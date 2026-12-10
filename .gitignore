@@ -15,4 +15,5 @@ terraform.rc
 tfplan
 *.pem
 terraform.exe
+.terraform.lock.hcl
 

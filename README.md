@@ -1,71 +1,121 @@
-# Dashboard ↔ Counting over Transit Gateway (Terraform)
+# AWS Route 53 & Transit Gateway Networking Labs (Terraform)
 
-## Traffic flow
+A modular, scenario-based AWS networking lab built with Terraform. Each scenario is kept independent so you can deploy, test, and destroy one routing or security pattern at a time without creating unrelated resources.
+
+## Traffic Flow (Current Baseline)
+```text
+User ─► Public NLB (TCP/80) ─► Internal ALB (HTTP/80) ─► Dashboard App :9002
+Dashboard App ─► http://counting.internal.example.com:9001
+             ─► Transit Gateway ─► Counting Internal ALB (HTTP/9001) ─► Counting App :9001
+Counting VPC internet egress ─► Transit Gateway ─► Dashboard VPC ─► NAT Gateway ─► IGW
 ```
-User ─► NLB (public, TCP/80) ─► ALB (internal, HTTP/80) ─► Dashboard App :9002
-Dashboard App ─► http://counting.internal.helloklaus.xyz:9001
-             ─► (TGW) ─► Counting ALB (internal, HTTP/9001) ─► Counting App :9001
-Counting VPC internet egress ─► TGW ─► Dashboard VPC ─► NAT GW ─► IGW
+
+---
+
+## Folder Structure
+```text
+terraform/
+├── assets/
+│   ├── simple-routing.png       # Architecture diagram for Phase 1
+│   └── weighted-routing.png     # Architecture diagram for Phase 2
+├── modules/
+│   ├── counting-stack/          # Counting VPC, private subnets, internal ALB, EC2, optional DynamoDB endpoint
+│   ├── dashboard-stack/         # Dashboard VPC, public/private subnets, IGW, NAT GW, Public NLB -> Internal ALB -> EC2
+│   ├── dynamodb-global-table/   # Multi-region DynamoDB Global Table + EC2 IAM read/write policy
+│   ├── iam-ssm/                 # Shared IAM role and instance profile for SSM Session Manager
+│   ├── tgw-peering/             # Inter-Region Transit Gateway peering + cross-region static routes
+│   └── transit-gateway/         # Regional Transit Gateway, VPC attachments, custom route table, egress routes
+├── scenarios/
+│   ├── simple-routing/          # Phase 1: Single-region Route 53 Simple Routing lab
+│   └── weighted-routing/        # Phase 2: Cross-region Route 53 Weighted Routing lab
+├── .gitignore                   # Ignores local state, tfvars, lock files, plans, keys, and binaries
+└── README.md                    # Lab overview, architecture, and scenario roadmap
 ```
 
-## Structure
-| Path | Purpose |
-|---|---|
-| `modules/iam-ssm/` | Shared EC2 IAM role + instance profile for SSM Session Manager |
-| `modules/dashboard-stack/` | Dashboard VPC, public/private subnets, IGW, NAT, Public NLB → Internal ALB → Dashboard EC2, optional public DNS |
-| `modules/counting-stack/` | Counting VPC, private subnets, internal ALB → Counting EC2, optional DynamoDB Gateway VPC Endpoint |
-| `modules/transit-gateway/` | Transit Gateway, VPC attachments, custom TGW route table, centralized NAT egress routes |
-| `modules/tgw-peering/` | Inter-Region Transit Gateway peering attachment + accepter + cross-region static routes |
-| `modules/dynamodb-global-table/` | Multi-region DynamoDB Global Table (`PAY_PER_REQUEST`) + EC2 IAM read/write policy attachment |
-| `scenarios/simple-routing/` | **Phase 1:** Single-region baseline (Dashboard + Counting v1 + Route 53 Simple Alias) |
-| `scenarios/weighted-routing/` | **Phase 2:** Multi-region Weighted Routing (Singapore v1 + Tokyo v2 via TGW Peering + DynamoDB Global Table) |
+- **`assets/`**: Architecture diagrams displayed in the scenario READMEs.
+- **`modules/`**: Reusable Terraform building blocks shared across scenarios. Each module contains `variables.tf`, `outputs.tf`, `versions.tf`, resource `.tf` files, and `templates/` for EC2 startup scripts where needed.
+- **`scenarios/`**: Independent, deployable lab scenarios. Each scenario folder holds its own `main.tf`, `dns.tf`, `variables.tf`, `outputs.tf`, `providers.tf`, `versions.tf`, `terraform.tfvars.example`, `.gitignore`, `README.md`, and isolated Terraform state.
+- **Root `README.md` & `.gitignore`**: Lab documentation, roadmap, and ignore rules protecting local `terraform.tfvars`, `*.tfstate*`, `.terraform/`, `.terraform.lock.hcl`, plan files, keys, and `terraform.exe`.
 
-## Usage
-Each scenario has its own isolated Terraform state and `terraform.tfvars`. Pick one scenario to deploy:
+---
+
+## Lab Resources and Architecture
+
+> **Note:** The components below are **implemented in this repository** for Phases 1 and 2 (deployed per scenario in your own AWS account). Phases 3–7 in the roadmap are **planned** and have not been created yet.
+
+| Component | What it is | Why it is used | How it interacts |
+|---|---|---|---|
+| **Terraform (`>= 1.10.0`)** (`hashicorp/aws ~> 6.75`, `hashicorp/time ~> 0.14`) | Infrastructure as Code tool | Builds, updates, and destroys each lab scenario cleanly and repeatably | Composes shared `modules/` inside each independent `scenarios/` folder |
+| **Amazon VPC, Subnets, Route Tables, IGW & NAT Gateway** | Isolated virtual networks | Separates public entry (Dashboard) from private workloads (Counting) | Dashboard VPC hosts the IGW and single NAT Gateway; Counting VPCs use private subnets only and send internet traffic to Dashboard's NAT Gateway |
+| **AWS Security Groups** | Stateful instance/LB firewalls | Enforces least-privilege access using standalone ingress/egress rules | Allows traffic only on required ports between Public NLB, Internal ALBs, and EC2 instances |
+| **Public Network Load Balancer (NLB)** | Layer 4 public load balancer (`TCP/80`) | Provides a stable public entry point per AZ | Forwards TCP traffic to the internal Dashboard ALB (`ALB`-type target group) |
+| **Internal Application Load Balancers (ALBs)** | Layer 7 internal load balancers | Handles HTTP routing and health checks (`HTTP/80` Dashboard, `HTTP/9001` Counting) | **All ALBs stay internal-facing across every scenario**; Dashboard ALB sits behind the Public NLB, and Counting ALBs sit behind Transit Gateway |
+| **AWS Transit Gateway (TGW) & TGW Peering** | Central network hub | Connects VPCs without mesh peering and centralizes outbound NAT | Connects Dashboard and Counting VPCs in Phase 1; peers primary and secondary Regions over the AWS backbone in Phase 2 |
+| **Amazon Route 53 Private Hosted Zone** | Internal DNS zone (`internal.example.com`) | Gives Dashboard a clean, stable DNS name instead of changing ALB DNS names | Resolves `counting.<private_zone_name>` inside attached VPCs using health-aware Alias `A` records |
+| **Amazon EC2 (Amazon Linux 2023) & `.tftpl` User Data** | Private `t3.micro` compute instances | Runs the Dashboard (`:9002`) and Counting (`:9001`) services | Configured with IMDSv2, encrypted `gp3` volumes, and startup scripts (HashiCorp demo binaries in Phase 1; synced Python/`boto3` service in Phase 2) |
+| **Amazon DynamoDB Global Table & Gateway VPC Endpoints** *(Phase 2)* | Serverless multi-region NoSQL table + private VPC endpoint | Keeps the counter value synced across Regions at near-zero cost without routing DB traffic through NAT | Counting EC2s read/write locally via free DynamoDB Gateway VPC Endpoints; AWS replicates updates privately across Regions |
+| **AWS IAM & SSM Session Manager** | Instance roles + remote shell service | Lets you connect and run test commands without SSH keys, public IPs, or bastion hosts | Attached to every EC2 instance; outputs ready-to-use `aws ssm` commands |
+
+### Why NLB, Transit Gateway, and Route 53?
+| Service | Problem it solves | Benefit |
+|---|---|---|
+| **NLB** (in front of ALB) | ALB IP addresses change over time, so firewalls needing fixed IPs cannot allowlist an ALB directly. | Provides static IPs per AZ at Layer 4 while the internal ALB still handles Layer 7 HTTP routing. |
+| **Transit Gateway** | VPC peering is 1:1, does not transit traffic, and does not share NAT gateways easily. | Uses a hub-and-spoke design with one attachment per VPC and centralized NAT egress (Counting VPCs need no NAT or IGW). |
+| **Route 53 Private Hosted Zone** | AWS-generated ALB DNS names are long and change if recreated. | Provides one clean internal name (`counting.internal.example.com`) with free health-aware Alias queries, visible only inside attached VPCs. |
+
+---
+
+## Scenario Progress Roadmap
+
+### Status Key
+- **Completed**: Implemented in the repository and verified.
+- **In-Progress**: Currently being built or partially implemented.
+- **Planned**: Scheduled for a future phase; not yet implemented.
+
+| Phase | Scenario | Description | Status | Scenario Folder |
+|---|---|---|---|---|
+| Phase 1 | Simple Routing | Single-region baseline with Public NLB, Internal ALBs, Transit Gateway, and Route 53 Simple Alias routing | Completed | [scenarios/simple-routing/](scenarios/simple-routing/) |
+| Phase 2 | Weighted Routing | Cross-region weighted traffic splitting over Inter-Region TGW Peering with DynamoDB Global Table sync and Gateway VPC Endpoints | Completed | [scenarios/weighted-routing/](scenarios/weighted-routing/) |
+| Phase 3 | Failover Routing | Active-passive cross-region failover (`PRIMARY` to `SECONDARY`) using Route 53 Failover Alias records over TGW Peering | Planned | TBD |
+| Phase 4 | Latency-Based Routing | Multi-region public Route 53 Latency routing pointing to regional Public NLBs (all ALBs remain internal-facing) | Planned | TBD |
+| Phase 5 | Geolocation Routing | Multi-region public Route 53 Geolocation routing (`SG`, `US`, and `*` Default) pointing to regional Public NLBs | Planned | TBD |
+| Phase 6 | AWS WAF Protection | Regional AWS WAFv2 Web ACL attached to the Internal ALB (Managed Rules, rate limiting, SQLi protection, encrypted logs) | Planned | TBD |
+| Phase 7 | Squid Egress Proxy | Centralized outbound Layer 7 domain filtering via a Squid forward proxy behind an Internal NLB (`TCP/3128`) over Transit Gateway | Planned | TBD |
+
+### Upcoming Phases (Planned)
+- **Phase 3 — Failover Routing** (`scenarios/failover-routing/`, *Planned*): Builds on Phase 2's cross-region TGW Peering setup, replacing weighted DNS with active-passive `PRIMARY` / `SECONDARY` Route 53 Failover Alias records so traffic shifts automatically if the primary region becomes unhealthy.
+- **Phase 4 — Latency-Based Routing** (`scenarios/latency-routing/`, *Planned*): Introduces public Route 53 DNS delegation and deploys regional `dashboard-stack` entry points (`Public NLB -> Internal ALB -> EC2`) in two Regions without TGW, routing internet users to the lowest-latency Public NLB.
+- **Phase 5 — Geolocation Routing** (`scenarios/geolocation-routing/`, *Planned*): Reuses Phase 4's multi-region Public NLB architecture and public Route 53 delegation to route traffic based on user country/location (`SG`, `US`, and `*` default).
+- **Phase 6 — AWS WAF Protection** (`scenarios/waf-protection/`, *Planned*): Adds a reusable `waf-regional` module and attaches an AWS WAFv2 Web ACL to the Internal Dashboard ALB (since AWS WAF attaches to ALB, not NLB, and NLB preserves client IPs) to test Managed Rules, rate limits, and logging.
+- **Phase 7 — Squid Egress Proxy** (`scenarios/squid-egress-proxy/`, *Planned*): Extends Phase 1 with a centralized Squid forward proxy behind an Internal NLB (`TCP/3128`) in the Dashboard VPC, restricting Counting VPC outbound traffic over TGW to approved domains only.
+
+---
+
+## Scenario Design Approach
+- **One scenario at a time:** Each scenario deploys only the resources needed for that specific test.
+- **Isolated state:** Each folder under `scenarios/` manages its own `terraform.tfstate` and `terraform.tfvars`.
+- **Shared modules:** Common infrastructure lives in `modules/` so scenarios stay short and easy to read.
+- **Internal ALBs everywhere:** Public entry always passes through a Public NLB first; ALBs remain internal-facing.
+
+---
+
+## Getting Started
+Pick one scenario folder, copy the example variables file, and replace the placeholders with your own AWS profile, domain, and tags:
 
 ```powershell
-cd c:\Users\Lawi\Desktop\aws\terraform\scenarios\simple-routing   # or weighted-routing
+cd scenarios/simple-routing   # or scenarios/weighted-routing
 Copy-Item terraform.tfvars.example terraform.tfvars
-# Edit terraform.tfvars (set aws_profile and required variables)
+# Edit terraform.tfvars (set aws_profile, private_zone_name, tags, etc.)
 terraform init
 terraform fmt -recursive
 terraform validate
 terraform plan -out tfplan
 terraform apply tfplan
 ```
-Open the `dashboard_url` output (wait 2–4 minutes for targets to become healthy). See each scenario's `README.md` for verification and cleanup steps.
+
+Open the `dashboard_url` output in your browser (allow 2–4 minutes for instance bootstrap and target health checks). See each scenario's `README.md` for verification steps and `terraform destroy` cleanup instructions.
 
 ## Notes
-- Deviation from diagram: Dashboard App SG has an extra **egress TCP/443 to 0.0.0.0/0** so the
-  instance can download the app, reach package repos and SSM through the NAT gateway.
-- Single NAT gateway / single public subnet matches the diagram. For production add a second
-  public subnet (and NAT per AZ) to `dashboard_public_subnet_cidrs`.
-- Instances are managed via SSM Session Manager – no SSH key or bastion required.
-
-### Why NLB, TGW and Route 53?
-| Service | Problem it solves | Benefit |
-|---|---|---|
-| **NLB** (in front of ALB) | ALB IPs change; clients/firewalls needing fixed IPs can't allowlist an ALB. | Static IP per AZ (or Elastic IP), ultra-low latency L4, millions of req/s, while the ALB still does L7 routing. |
-| **Transit Gateway** | VPC peering is 1:1 and non-transitive – N VPCs need N×(N-1)/2 peerings, and no shared egress. | Hub-and-spoke: one attachment per VPC, central route tables, centralized NAT egress (Counting VPC needs no NAT/IGW → lower cost, smaller attack surface). |
-| **Route 53 Private Hosted Zone** | ALB DNS names are long, AWS-generated, and change if the ALB is recreated; hardcoding them couples services. | Stable internal name (`counting.internal.helloklaus.xyz`), Alias to ALB (free queries, health-aware), only resolvable inside associated VPCs. |
-
-### Lab coverage vs. JD – L3 Network & Firewall Engineer
-| JD domain / responsibility | Done in this lab | Status |
-|---|---|---|
-| **VPC, subnets, routing** | 2 VPCs, public/private tiers across AZs, per-tier route tables (local / IGW / NAT / TGW). | ✅ |
-| **Transit Gateway** | Custom TGW route table (default assoc/propagation disabled), static routes, **centralized egress** (Counting → TGW → Dashboard NAT) incl. return route in public RT. | ✅ |
-| **Security Groups** | 5 least-privilege SGs, SG-to-SG reference (NLB → ALB), one rule per resource (`aws_vpc_security_group_*_rule`). | ✅ |
-| **Policy / rule review** | Reviewed diagram rules; identified gap (app needs 443 egress for bootstrap/SSM) and documented the deviation. | ✅ |
-| **ALB / NLB** | Public NLB (TCP/80) → ALB-type target group → internal ALB (HTTP/80) → app; internal ALB across TGW; health checks tuned. | ✅ |
-| **Route 53** | Private hosted zone associated with 2 VPCs, Alias A record (simple routing) to internal ALB. | ✅ |
-| **L3 troubleshooting / RCA** | `terraform destroy` failed with `ResourceInUse` on ALB listener → root cause: NLB target still draining (300s deregistration delay) → fix: `deregistration_delay = 0` + `time_sleep` destroy ordering. | ✅ |
-| **Controlled change** | IaC with pinned providers, `plan` before `apply`, remote state + locking option, documented backout (`destroy`). | ✅ |
-| **Documentation** | Architecture diagram, traffic flow, SG/route tables, this README. | ✅ |
-| **Security hardening** | IMDSv2, encrypted EBS, default SG locked down, SSM instead of SSH, no public IPs on instances. | ✅ |
-| **NACLs** | Not yet (default NACL). | ⬜ Next |
-| **VPN** (Site-to-Site, BGP/static to TGW) | Not yet. | ⬜ Next |
-| **AWS Network Firewall** (inspection VPC on TGW) | Not yet. | ⬜ Next |
-| **WAF** (on ALB) | Not yet. | ⬜ Next |
-| **GWLB** + **Palo Alto** VM-Series | Not yet. | ⬜ Next |
-| **Squid** proxy (egress filtering) | Not yet. | ⬜ Next |
-| **Network optimisation / observability** | Not yet (VPC Flow Logs, TGW Flow Logs, Reachability Analyzer). | ⬜ Next |
+- **Outbound HTTPS on Dashboard:** Dashboard App SG includes egress `TCP/443 -> 0.0.0.0/0` so EC2 instances can download app packages and register with AWS SSM through the NAT Gateway.
+- **Single NAT Gateway:** Lab scenarios use one public subnet and one NAT Gateway to keep costs low. For production, deploy NAT Gateways across multiple Availability Zones.
+- **No SSH keys required:** Instances have no public IPs and are managed via AWS SSM Session Manager.
