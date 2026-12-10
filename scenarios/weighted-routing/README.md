@@ -3,15 +3,7 @@
 Tests **Route 53 Weighted Routing** across two AWS Regions (`ap-southeast-1` 80% / `ap-northeast-1` 20%) connected via **Inter-Region Transit Gateway Peering**, with centralized NAT egress through the primary region.
 
 ## Architecture
-```text
-User ─► Public NLB (TCP/80) ─► Internal ALB (HTTP/80) ─► Dashboard App (:9002, ap-southeast-1)
-Dashboard App ─► http://counting.internal.helloklaus.xyz:9001 (Weighted Alias A)
-  ├── Weight 80 (80%) ─► SG TGW (ASN 64512) ─► Counting v1 ALB (:9001) ─► EC2 (10.30.0.0/16)
-  └── Weight 20 (20%) ─► SG TGW ══(Inter-Region Peering)══► TYO TGW (ASN 64513)
-                                                               ─► Counting v2 ALB (:9001) ─► EC2 (10.40.0.0/16)
-Centralized Egress:
-  Counting v1 & v2 (0.0.0.0/0) ─► TGW (Peering) ─► Dashboard NAT GW ─► IGW
-```
+![Weighted Routing Architecture](../../assets/weighted-routing.png)
 
 ## What This Scenario Solves & Real Fixes
 **What Weighted Routing + TGW Peering solves (simple):**
@@ -33,7 +25,7 @@ Centralized Egress:
 
 ## Usage
 ```powershell
-cd c:\Users\Lawi\Desktop\aws\terraform\scenarios\weighted-routing
+cd scenarios/weighted-routing
 Copy-Item terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars (set aws_profile, regions, weights, etc.)
 terraform init
@@ -47,7 +39,7 @@ terraform apply tfplan
 2. Connect to Dashboard via `ssm_session_commands.dashboard` and query over multiple TTL windows (60s Alias TTL):
    ```bash
    for i in $(seq 1 20); do
-     curl -s http://counting.internal.helloklaus.xyz:9001 | tr -d '\n'
+     curl -s http://counting.internal.example.com:9001 | tr -d '\n'
      echo ""
      sleep 1
    done

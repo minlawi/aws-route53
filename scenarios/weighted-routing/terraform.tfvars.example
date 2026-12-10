@@ -7,17 +7,17 @@
 #------------------------------------------------------------------------------
 # 1. Required (Account & Environment)
 #------------------------------------------------------------------------------
-aws_profile          = "<your-aws-cli-profile>" # e.g. "master-cli-admin" or "default"
+aws_profile          = "<your-aws-cli-profile>" # Replace with your AWS CLI profile name (e.g. "default")
 aws_region           = "ap-southeast-1"         # Primary Region (Dashboard + Counting v1)
 secondary_aws_region = "ap-northeast-1"         # Secondary Region (Counting v2)
 project_name         = "demo"                   # 1-12 lowercase alphanumeric/hyphens
 environment          = "wgt"                    # Keep distinct from other scenarios (e.g. sim)
 
-private_zone_name    = "internal.helloklaus.xyz"
+private_zone_name    = "internal.example.com" # Replace with your own private domain
 counting_record_name = "counting"
 
 tags = {
-  Owner = "lawi"
+  Owner = "<your-name>"
 }
 
 #------------------------------------------------------------------------------
