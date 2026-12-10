@@ -1,0 +1,54 @@
+#==============================================================================
+# Scenario 2: Cross-Region Weighted Routing - Example Variables
+# Copy to terraform.tfvars before running plan/apply:
+#   Copy-Item terraform.tfvars.example terraform.tfvars
+#==============================================================================
+
+#------------------------------------------------------------------------------
+# 1. Required (Account & Environment)
+#------------------------------------------------------------------------------
+aws_profile          = "<your-aws-cli-profile>" # e.g. "master-cli-admin" or "default"
+aws_region           = "ap-southeast-1"         # Primary Region (Dashboard + Counting v1)
+secondary_aws_region = "ap-northeast-1"         # Secondary Region (Counting v2)
+project_name         = "demo"                   # 1-12 lowercase alphanumeric/hyphens
+environment          = "wgt"                    # Keep distinct from other scenarios (e.g. sim)
+
+private_zone_name    = "internal.helloklaus.xyz"
+counting_record_name = "counting"
+
+tags = {
+  Owner = "lawi"
+}
+
+#------------------------------------------------------------------------------
+# 2. Networking, Cross-Region TGW & Weighted Routing
+#------------------------------------------------------------------------------
+dashboard_vpc_cidr             = "10.10.0.0/16"
+dashboard_public_subnet_cidrs  = ["10.10.1.0/24"]
+dashboard_private_subnet_cidrs = ["10.10.11.0/24", "10.10.12.0/24"]
+
+counting_vpc_cidr             = "10.30.0.0/16"
+counting_private_subnet_cidrs = ["10.30.11.0/24", "10.30.12.0/24"]
+
+counting_v2_vpc_cidr             = "10.40.0.0/16" # Must not overlap Dashboard or Counting v1
+counting_v2_private_subnet_cidrs = ["10.40.11.0/24", "10.40.12.0/24"]
+
+tgw_amazon_side_asn           = 64512
+secondary_tgw_amazon_side_asn = 64513 # Must be distinct from tgw_amazon_side_asn
+
+counting_v1_weight    = 80   # Relative weight (0-255): 80/(80+20) = 80%
+counting_v2_weight    = 20   # Relative weight (0-255): 20/(80+20) = 20%
+enable_synced_counter = true # Uses PAY_PER_REQUEST DynamoDB Global Table (~$0 lab cost)
+
+#------------------------------------------------------------------------------
+# 3. Optional Overrides (uncomment to customize defaults)
+#------------------------------------------------------------------------------
+# nlb_allowed_ingress_cidrs  = ["0.0.0.0/0"]
+# enable_deletion_protection = false
+# instance_type              = "t3.micro"
+# root_volume_size           = 10
+# key_name                   = null # Leave null and use SSM Session Manager
+# dashboard_app_port         = 9002
+# counting_app_port          = 9001
+# dashboard_app_download_url = "https://github.com/hashicorp/demo-consul-101/releases/download/v0.0.5/dashboard-service_linux_amd64.zip"
+# counting_app_download_url  = "https://github.com/hashicorp/demo-consul-101/releases/download/v0.0.5/counting-service_linux_amd64.zip"

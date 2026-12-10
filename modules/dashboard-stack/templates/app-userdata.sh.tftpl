@@ -1,0 +1,50 @@
+#!/bin/bash
+# Rendered by Terraform templatefile(). Installs the service as a hardened systemd unit.
+set -euxo pipefail
+
+SERVICE_NAME="${service_name}"
+APP_PORT="${app_port}"
+DOWNLOAD_URL="${download_url}"
+
+# Wait for outbound internet (NAT / TGW) before running dnf or downloading.
+for i in $(seq 1 60); do
+  if curl -fsS -I --max-time 5 -o /dev/null https://github.com; then
+    break
+  fi
+  sleep 5
+done
+
+command -v unzip >/dev/null 2>&1 || dnf install -y unzip
+
+WORKDIR=$(mktemp -d)
+curl -fsSL --retry 30 --retry-delay 10 --retry-all-errors -o "$WORKDIR/app.zip" "$DOWNLOAD_URL"
+unzip -o "$WORKDIR/app.zip" -d "$WORKDIR/app"
+BIN=$(find "$WORKDIR/app" -type f | head -n 1)
+install -m 0755 "$BIN" "/usr/local/bin/$SERVICE_NAME"
+rm -rf "$WORKDIR"
+
+id -u "$SERVICE_NAME" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$SERVICE_NAME"
+
+cat > "/etc/systemd/system/$SERVICE_NAME.service" <<EOF
+[Unit]
+Description=${service_name}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$SERVICE_NAME
+Environment=PORT=$APP_PORT
+%{ for key, value in environment ~}
+Environment=${key}=${value}
+%{ endfor ~}
+ExecStart=/usr/local/bin/$SERVICE_NAME
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now "$SERVICE_NAME"
