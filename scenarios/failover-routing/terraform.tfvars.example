@@ -1,0 +1,56 @@
+#==============================================================================
+# Scenario 3: Cross-Region Failover Routing - Example Variables
+# Copy to terraform.tfvars before running plan/apply:
+#   Copy-Item terraform.tfvars.example terraform.tfvars
+#==============================================================================
+
+#------------------------------------------------------------------------------
+# 1. Required (Account & Environment)
+#------------------------------------------------------------------------------
+aws_profile          = "<your-aws-cli-profile>" # Replace with your AWS CLI profile name (e.g. "default")
+aws_region           = "ap-southeast-1"         # Primary Region (Dashboard + Counting Primary)
+secondary_aws_region = "ap-northeast-1"         # Secondary Region (Counting Secondary)
+project_name         = "demo"                   # 1-12 lowercase alphanumeric/hyphens
+environment          = "fo"                     # Keep distinct from other scenarios (e.g. sim, wgt)
+
+private_zone_name    = "internal.example.com" # Replace with your own private domain
+counting_record_name = "counting"
+
+tags = {
+  Owner = "<your-name>"
+}
+
+#------------------------------------------------------------------------------
+# 2. Networking & Cross-Region TGW
+#------------------------------------------------------------------------------
+dashboard_vpc_cidr             = "10.10.0.0/16"
+dashboard_public_subnet_cidrs  = ["10.10.1.0/24"]
+dashboard_private_subnet_cidrs = ["10.10.11.0/24", "10.10.12.0/24"]
+
+counting_primary_vpc_cidr             = "10.30.0.0/16"
+counting_primary_private_subnet_cidrs = ["10.30.11.0/24", "10.30.12.0/24"]
+
+counting_secondary_vpc_cidr             = "10.40.0.0/16" # Must not overlap Dashboard or Counting Primary
+counting_secondary_private_subnet_cidrs = ["10.40.11.0/24", "10.40.12.0/24"]
+
+tgw_amazon_side_asn           = 64512
+secondary_tgw_amazon_side_asn = 64513 # Must be distinct from tgw_amazon_side_asn
+
+enable_synced_counter = true # Uses PAY_PER_REQUEST DynamoDB Global Table (~$0 lab cost)
+
+#------------------------------------------------------------------------------
+# 3. Least-Privilege Public NLB Ingress
+#------------------------------------------------------------------------------
+nlb_allowed_ingress_cidrs = ["<your-public-ip>/32"] # Replace with your public IP/32 for least privilege, or ["0.0.0.0/0"] for open lab testing
+
+#------------------------------------------------------------------------------
+# 4. Optional Overrides (uncomment to customize defaults)
+#------------------------------------------------------------------------------
+# enable_deletion_protection = false
+# instance_type              = "t3.micro"
+# root_volume_size           = 10
+# key_name                   = null # Leave null and use SSM Session Manager
+# dashboard_app_port         = 9002
+# counting_app_port          = 9001
+# dashboard_app_download_url = "https://github.com/hashicorp/demo-consul-101/releases/download/v0.0.5/dashboard-service_linux_amd64.zip"
+# counting_app_download_url  = "https://github.com/hashicorp/demo-consul-101/releases/download/v0.0.5/counting-service_linux_amd64.zip"
