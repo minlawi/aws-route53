@@ -5,8 +5,6 @@ Tests **Route 53 Weighted Routing** across two AWS Regions (`ap-southeast-1` 80%
 ## Architecture
 ![Weighted Routing Architecture](../../assets/weighted-routing.png)
 
-- [Interactive Traffic Flow Diagram (Excalidraw)](https://app.excalidraw.com/s/1GkvF5YK7dJ/9pcBXYW6hiX)
-
 ## What This Scenario Solves
 - **Safe traffic splitting (80/20):** Splits traffic between Singapore (`counting-v1`, weight `80`) and Tokyo (`counting-v2`, weight `20`) in DNS with zero app changes.
 - **Instant traffic drain (`weight = 0`):** Setting `counting_v2_weight = 0` shifts 100% of traffic back to Singapore while keeping Tokyo warm. *(Note: never set **all** records to `0`, or Route 53 splits traffic equally across them.)*
