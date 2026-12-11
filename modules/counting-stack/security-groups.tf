@@ -30,12 +30,13 @@ resource "aws_vpc_security_group_ingress_rule" "alb_from_clients" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "alb_to_app" {
-  security_group_id = aws_security_group.alb.id
-  description       = "Counting app port"
-  ip_protocol       = "tcp"
-  from_port         = var.app_port
-  to_port           = var.app_port
-  cidr_ipv4         = var.vpc_cidr
+  security_group_id            = aws_security_group.alb.id
+  description                  = "Counting app port"
+  ip_protocol                  = "tcp"
+  from_port                    = var.app_port
+  to_port                      = var.app_port
+  cidr_ipv4                    = var.strict_sg_references ? null : var.vpc_cidr
+  referenced_security_group_id = var.strict_sg_references ? aws_security_group.app.id : null
 }
 
 #------------------------------------------------------------------------------
@@ -54,12 +55,13 @@ resource "aws_security_group" "app" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "app_from_vpc" {
-  security_group_id = aws_security_group.app.id
-  description       = "Counting app from Counting VPC (ALB)"
-  ip_protocol       = "tcp"
-  from_port         = var.app_port
-  to_port           = var.app_port
-  cidr_ipv4         = var.vpc_cidr
+  security_group_id            = aws_security_group.app.id
+  description                  = var.strict_sg_references ? "Counting app from Counting ALB SG" : "Counting app from Counting VPC (ALB)"
+  ip_protocol                  = "tcp"
+  from_port                    = var.app_port
+  to_port                      = var.app_port
+  cidr_ipv4                    = var.strict_sg_references ? null : var.vpc_cidr
+  referenced_security_group_id = var.strict_sg_references ? aws_security_group.alb.id : null
 }
 
 resource "aws_vpc_security_group_egress_rule" "app_all" {

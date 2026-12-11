@@ -100,3 +100,9 @@ variable "enable_deletion_protection" {
   type        = bool
   default     = false
 }
+
+variable "strict_sg_references" {
+  description = "When true, use strict SG-to-SG references instead of VPC CIDR for NLB -> ALB and ALB <-> App rules."
+  type        = bool
+  default     = false
+}

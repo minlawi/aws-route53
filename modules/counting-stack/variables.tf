@@ -96,6 +96,12 @@ variable "enable_deletion_protection" {
   default     = false
 }
 
+variable "strict_sg_references" {
+  description = "When true, use strict SG-to-SG references instead of VPC CIDR for ALB <-> App rules."
+  type        = bool
+  default     = false
+}
+
 variable "dynamodb_table_name" {
   description = "Optional DynamoDB Global Table name for cross-region synced counting. Leave null to use the standalone in-memory counting-service binary."
   type        = string
