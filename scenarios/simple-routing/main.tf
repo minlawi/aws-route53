@@ -4,6 +4,16 @@ locals {
   counting_fqdn        = "${var.counting_record_name}.${var.private_zone_name}"
   counting_service_url = "http://${local.counting_fqdn}:${var.counting_app_port}"
 
+  counting_least_privilege_egress = {
+    https = {
+      description = "HTTPS egress for bootstrap, package repos, and SSM"
+      ip_protocol = "tcp"
+      from_port   = 443
+      to_port     = 443
+      cidr_ipv4   = "0.0.0.0/0"
+    }
+  }
+
   common_tags = merge(
     {
       Project     = var.project_name
@@ -29,7 +39,8 @@ module "dashboard" {
   public_subnet_cidrs        = var.dashboard_public_subnet_cidrs
   private_subnet_cidrs       = var.dashboard_private_subnet_cidrs
   nlb_allowed_ingress_cidrs  = var.nlb_allowed_ingress_cidrs
-  upstream_cidrs             = [var.counting_vpc_cidr]
+  strict_sg_references       = true
+  upstream_cidrs             = var.counting_private_subnet_cidrs
   upstream_port              = var.counting_app_port
   app_port                   = var.dashboard_app_port
   app_download_url           = var.dashboard_app_download_url
@@ -47,7 +58,10 @@ module "counting" {
   name                       = "${local.name}-cnt"
   vpc_cidr                   = var.counting_vpc_cidr
   private_subnet_cidrs       = var.counting_private_subnet_cidrs
-  allowed_ingress_cidrs      = [var.dashboard_vpc_cidr]
+  allowed_ingress_cidrs      = var.dashboard_private_subnet_cidrs
+  strict_sg_references       = true
+  allow_all_egress           = false
+  custom_egress_rules        = local.counting_least_privilege_egress
   app_port                   = var.counting_app_port
   app_download_url           = var.counting_app_download_url
   instance_type              = var.instance_type
