@@ -91,9 +91,9 @@ output "dynamodb_vpc_endpoint_ids" {
 output "testing_commands" {
   description = "Ready-to-run SSM commands to stop/start counting-service for failover testing."
   value = {
-    stop_counting_v1  = "aws ssm send-command --profile ${var.aws_profile} --region ${var.aws_region} --instance-ids ${module.counting_v1.instance_id} --document-name AWS-RunShellScript --parameters \"commands=sudo systemctl stop counting-service\""
-    start_counting_v1 = "aws ssm send-command --profile ${var.aws_profile} --region ${var.aws_region} --instance-ids ${module.counting_v1.instance_id} --document-name AWS-RunShellScript --parameters \"commands=sudo systemctl start counting-service\""
-    stop_counting_v2  = "aws ssm send-command --profile ${var.aws_profile} --region ${var.secondary_aws_region} --instance-ids ${module.counting_v2.instance_id} --document-name AWS-RunShellScript --parameters \"commands=sudo systemctl stop counting-service\""
-    start_counting_v2 = "aws ssm send-command --profile ${var.aws_profile} --region ${var.secondary_aws_region} --instance-ids ${module.counting_v2.instance_id} --document-name AWS-RunShellScript --parameters \"commands=sudo systemctl start counting-service\""
+    stop_counting_v1  = "aws ssm send-command --profile ${var.aws_profile} --region ${var.aws_region} --instance-ids ${module.counting_v1.instance_id} --document-name AWS-RunShellScript --parameters 'commands=sudo systemctl stop counting-service'"
+    start_counting_v1 = "aws ssm send-command --profile ${var.aws_profile} --region ${var.aws_region} --instance-ids ${module.counting_v1.instance_id} --document-name AWS-RunShellScript --parameters 'commands=sudo systemctl start counting-service'"
+    stop_counting_v2  = "aws ssm send-command --profile ${var.aws_profile} --region ${var.secondary_aws_region} --instance-ids ${module.counting_v2.instance_id} --document-name AWS-RunShellScript --parameters 'commands=sudo systemctl stop counting-service'"
+    start_counting_v2 = "aws ssm send-command --profile ${var.aws_profile} --region ${var.secondary_aws_region} --instance-ids ${module.counting_v2.instance_id} --document-name AWS-RunShellScript --parameters 'commands=sudo systemctl start counting-service'"
   }
 }
