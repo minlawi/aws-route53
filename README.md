@@ -16,6 +16,7 @@ Counting VPC internet egress ─► Transit Gateway ─► Dashboard VPC ─► 
 ```text
 terraform/
 ├── assets/
+│   ├── failover-routing.png     # Architecture diagram for Phase 3
 │   ├── simple-routing.png       # Architecture diagram for Phase 1
 │   └── weighted-routing.png     # Architecture diagram for Phase 2
 ├── modules/
@@ -26,6 +27,7 @@ terraform/
 │   ├── tgw-peering/             # Inter-Region Transit Gateway peering + cross-region static routes
 │   └── transit-gateway/         # Regional Transit Gateway, VPC attachments, custom route table, egress routes
 ├── scenarios/
+│   ├── failover-routing/        # Phase 3: Cross-region Route 53 Failover Routing lab
 │   ├── simple-routing/          # Phase 1: Single-region Route 53 Simple Routing lab
 │   └── weighted-routing/        # Phase 2: Cross-region Route 53 Weighted Routing lab
 ├── .gitignore                   # Ignores local state, tfvars, lock files, plans, keys, and binaries
@@ -41,13 +43,13 @@ terraform/
 
 ## Lab Resources and Architecture
 
-> **Note:** The components below are **implemented in this repository** for Phases 1 and 2 (deployed per scenario in your own AWS account). Phases 3–7 in the roadmap are **planned** and have not been created yet.
+> **Note:** The components below are **implemented in this repository** for Phases 1–3 (deployed per scenario in your own AWS account). Phases 4–7 in the roadmap are **planned** and have not been created yet.
 
 | Component | What it is | Why it is used | How it interacts |
 |---|---|---|---|
 | **Terraform (`>= 1.10.0`)** (`hashicorp/aws ~> 6.75`, `hashicorp/time ~> 0.14`) | Infrastructure as Code tool | Builds, updates, and destroys each lab scenario cleanly and repeatably | Composes shared `modules/` inside each independent `scenarios/` folder |
 | **Amazon VPC, Subnets, Route Tables, IGW & NAT Gateway** | Isolated virtual networks | Separates public entry (Dashboard) from private workloads (Counting) | Dashboard VPC hosts the IGW and single NAT Gateway; Counting VPCs use private subnets only and send internet traffic to Dashboard's NAT Gateway |
-| **AWS Security Groups** | Stateful instance/LB firewalls | Enforces least-privilege access using standalone ingress/egress rules | Allows traffic only on required ports between Public NLB, Internal ALBs, and EC2 instances |
+| **AWS Security Groups** | Stateful instance/LB firewalls | Enforces least-privilege access using standalone ingress/egress rules | Uses strict SG-to-SG references (`strict_sg_references = true`), `/24` cross-TGW subnet rules, and `TCP/443`-only private EC2 egress across Phases 1–3 |
 | **Public Network Load Balancer (NLB)** | Layer 4 public load balancer (`TCP/80`) | Provides a stable public entry point per AZ | Forwards TCP traffic to the internal Dashboard ALB (`ALB`-type target group) |
 | **Internal Application Load Balancers (ALBs)** | Layer 7 internal load balancers | Handles HTTP routing and health checks (`HTTP/80` Dashboard, `HTTP/9001` Counting) | **All ALBs stay internal-facing across every scenario**; Dashboard ALB sits behind the Public NLB, and Counting ALBs sit behind Transit Gateway |
 | **AWS Transit Gateway (TGW) & TGW Peering** | Central network hub | Connects VPCs without mesh peering and centralizes outbound NAT | Connects Dashboard and Counting VPCs in Phase 1; peers primary and secondary Regions over the AWS backbone in Phase 2 |
@@ -76,14 +78,13 @@ terraform/
 |---|---|---|---|---|
 | Phase 1 | Simple Routing | Single-region baseline with Public NLB, Internal ALBs, Transit Gateway, and Route 53 Simple Alias routing | Completed | [scenarios/simple-routing/](scenarios/simple-routing/) |
 | Phase 2 | Weighted Routing | Cross-region weighted traffic splitting over Inter-Region TGW Peering with DynamoDB Global Table sync and Gateway VPC Endpoints | Completed | [scenarios/weighted-routing/](scenarios/weighted-routing/) |
-| Phase 3 | Failover Routing | Active-passive cross-region failover (`PRIMARY` to `SECONDARY`) using Route 53 Failover Alias records over TGW Peering | Planned | TBD |
+| Phase 3 | Failover Routing | Active-passive cross-region failover (`PRIMARY` to `SECONDARY`) using Route 53 Failover Alias records over TGW Peering with strict least-privilege Security Groups | Completed | [scenarios/failover-routing/](scenarios/failover-routing/) |
 | Phase 4 | Latency-Based Routing | Multi-region public Route 53 Latency routing pointing to regional Public NLBs (all ALBs remain internal-facing) | Planned | TBD |
 | Phase 5 | Geolocation Routing | Multi-region public Route 53 Geolocation routing (`SG`, `US`, and `*` Default) pointing to regional Public NLBs | Planned | TBD |
 | Phase 6 | AWS WAF Protection | Regional AWS WAFv2 Web ACL attached to the Internal ALB (Managed Rules, rate limiting, SQLi protection, encrypted logs) | Planned | TBD |
 | Phase 7 | Squid Egress Proxy | Centralized outbound Layer 7 domain filtering via a Squid forward proxy behind an Internal NLB (`TCP/3128`) over Transit Gateway | Planned | TBD |
 
 ### Upcoming Phases (Planned)
-- **Phase 3 — Failover Routing** (`scenarios/failover-routing/`, *Planned*): Builds on Phase 2's cross-region TGW Peering setup, replacing weighted DNS with active-passive `PRIMARY` / `SECONDARY` Route 53 Failover Alias records so traffic shifts automatically if the primary region becomes unhealthy.
 - **Phase 4 — Latency-Based Routing** (`scenarios/latency-routing/`, *Planned*): Introduces public Route 53 DNS delegation and deploys regional `dashboard-stack` entry points (`Public NLB -> Internal ALB -> EC2`) in two Regions without TGW, routing internet users to the lowest-latency Public NLB.
 - **Phase 5 — Geolocation Routing** (`scenarios/geolocation-routing/`, *Planned*): Reuses Phase 4's multi-region Public NLB architecture and public Route 53 delegation to route traffic based on user country/location (`SG`, `US`, and `*` default).
 - **Phase 6 — AWS WAF Protection** (`scenarios/waf-protection/`, *Planned*): Adds a reusable `waf-regional` module and attaches an AWS WAFv2 Web ACL to the Internal Dashboard ALB (since AWS WAF attaches to ALB, not NLB, and NLB preserves client IPs) to test Managed Rules, rate limits, and logging.
@@ -103,7 +104,7 @@ terraform/
 Pick one scenario folder, copy the example variables file, and replace the placeholders with your own AWS profile, domain, and tags:
 
 ```powershell
-cd scenarios/simple-routing   # or scenarios/weighted-routing
+cd scenarios/simple-routing   # or weighted-routing / failover-routing
 Copy-Item terraform.tfvars.example terraform.tfvars
 # Edit terraform.tfvars (set aws_profile, private_zone_name, tags, etc.)
 terraform init
