@@ -26,12 +26,12 @@ resource "aws_lb_target_group" "app" {
     enabled             = true
     protocol            = "HTTP"
     port                = "traffic-port"
-    path                = "/"
+    path                = var.use_region_info_page ? "/health" : "/"
     matcher             = "200-399"
-    interval            = 15
-    timeout             = 5
-    healthy_threshold   = 3
-    unhealthy_threshold = 3
+    interval            = var.health_check_interval
+    timeout             = var.health_check_timeout
+    healthy_threshold   = var.health_check_healthy_threshold
+    unhealthy_threshold = var.health_check_unhealthy_threshold
   }
 
   tags = { Name = "${var.name}-dashboard-app-tg" }
@@ -86,11 +86,12 @@ resource "aws_lb_target_group" "alb" {
     enabled             = true
     protocol            = "HTTP"
     port                = "traffic-port"
-    path                = "/"
+    path                = var.use_region_info_page ? "/health" : "/"
     matcher             = "200-399"
-    interval            = 30
-    healthy_threshold   = 3
-    unhealthy_threshold = 3
+    interval            = var.health_check_interval
+    timeout             = var.health_check_timeout
+    healthy_threshold   = var.health_check_healthy_threshold
+    unhealthy_threshold = var.health_check_unhealthy_threshold
   }
 
   tags = { Name = "${var.name}-dashboard-alb-tg" }

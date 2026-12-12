@@ -6,7 +6,12 @@ resource "aws_instance" "dashboard" {
   iam_instance_profile   = var.iam_instance_profile_name
   key_name               = var.key_name
 
-  user_data = templatefile("${path.module}/templates/app-userdata.sh.tftpl", {
+  user_data = var.use_region_info_page ? templatefile("${path.module}/templates/region-info-userdata.sh.tftpl", {
+    service_name = "dashboard-service"
+    app_port     = var.app_port
+    region_label = var.region_label
+    environment  = var.app_environment
+    }) : templatefile("${path.module}/templates/app-userdata.sh.tftpl", {
     service_name = "dashboard-service"
     app_port     = var.app_port
     download_url = var.app_download_url

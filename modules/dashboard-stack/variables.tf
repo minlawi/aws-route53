@@ -106,3 +106,59 @@ variable "strict_sg_references" {
   type        = bool
   default     = false
 }
+
+variable "use_region_info_page" {
+  description = "When true, serve a lightweight built-in Python Region Info page (showing Region/AZ/Instance ID) instead of downloading the Consul demo dashboard binary."
+  type        = bool
+  default     = false
+}
+
+variable "region_label" {
+  description = "Friendly label shown on the built-in Region Info page (e.g. Singapore Primary)."
+  type        = string
+  default     = ""
+}
+
+variable "health_check_interval" {
+  description = "ALB/NLB target group health check interval in seconds (5-300). Lower values speed up failover detection."
+  type        = number
+  default     = 5
+
+  validation {
+    condition     = var.health_check_interval >= 5 && var.health_check_interval <= 300
+    error_message = "health_check_interval must be between 5 and 300 seconds."
+  }
+}
+
+variable "health_check_timeout" {
+  description = "ALB/NLB target group health check timeout in seconds (2-120, must be < health_check_interval)."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.health_check_timeout >= 2 && var.health_check_timeout <= 120 && var.health_check_timeout < var.health_check_interval
+    error_message = "health_check_timeout must be between 2 and 120 seconds and less than health_check_interval."
+  }
+}
+
+variable "health_check_healthy_threshold" {
+  description = "Consecutive health check successes required before considering an unhealthy target healthy (2-10)."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.health_check_healthy_threshold >= 2 && var.health_check_healthy_threshold <= 10
+    error_message = "health_check_healthy_threshold must be between 2 and 10."
+  }
+}
+
+variable "health_check_unhealthy_threshold" {
+  description = "Consecutive health check failures required before considering a target unhealthy (2-10)."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.health_check_unhealthy_threshold >= 2 && var.health_check_unhealthy_threshold <= 10
+    error_message = "health_check_unhealthy_threshold must be between 2 and 10."
+  }
+}
