@@ -1,0 +1,61 @@
+#==============================================================================
+# Scenario 6: AWS WAF Protection - Example Variables
+# Copy to terraform.tfvars before running plan/apply:
+#   Copy-Item terraform.tfvars.example terraform.tfvars
+#==============================================================================
+
+#------------------------------------------------------------------------------
+# 1. Required (Account & Environment)
+#------------------------------------------------------------------------------
+aws_profile  = "<your-aws-cli-profile>" # Replace with your AWS CLI profile name (e.g. "default")
+aws_region   = "ap-southeast-1"
+project_name = "demo" # 1-12 lowercase alphanumeric/hyphens
+environment  = "waf"  # Keep distinct from other scenarios
+
+private_zone_name    = "internal.example.com" # Replace with your own private domain
+counting_record_name = "counting"
+
+tags = {
+  Owner = "<your-name>"
+}
+
+#------------------------------------------------------------------------------
+# 2. Networking & Transit Gateway
+#------------------------------------------------------------------------------
+dashboard_vpc_cidr             = "10.10.0.0/16"
+dashboard_public_subnet_cidrs  = ["10.10.1.0/24"]
+dashboard_private_subnet_cidrs = ["10.10.11.0/24", "10.10.12.0/24"]
+
+counting_vpc_cidr             = "10.30.0.0/16"
+counting_private_subnet_cidrs = ["10.30.11.0/24", "10.30.12.0/24"]
+
+tgw_amazon_side_asn = 64512
+
+#------------------------------------------------------------------------------
+# 3. AWS WAFv2 Settings
+#------------------------------------------------------------------------------
+waf_count_mode_only                  = false # Set true first to observe matches before blocking
+waf_enable_rate_limit                = true
+waf_rate_limit                       = 50 # Max requests per client IP per window (min 10)
+waf_rate_limit_window_sec            = 60 # Allowed: 60, 120, 300, 600
+waf_rate_limit_response_code         = 429
+waf_enable_common_rule_set           = true
+waf_common_rule_set_count_overrides  = []
+waf_enable_known_bad_inputs_rule_set = true
+waf_enable_sqli_rule_set             = true
+waf_enable_logging                   = true
+waf_log_retention_days               = 7
+waf_redacted_headers                 = ["authorization", "cookie"]
+waf_rate_limit_exempt_uri_prefix     = "/health"
+enable_waf_monitor                   = true
+
+#------------------------------------------------------------------------------
+# 4. Optional Overrides (uncomment to customize defaults)
+#------------------------------------------------------------------------------
+# nlb_allowed_ingress_cidrs  = ["0.0.0.0/0"] # Or ["<your-public-ip>/32"]
+# enable_deletion_protection = false
+# instance_type              = "t3.micro"
+# root_volume_size           = 10
+# key_name                   = null # Leave null and use SSM Session Manager
+# use_region_info_page       = true
+# region_label               = "Singapore (WAF Protected - ap-southeast-1)"

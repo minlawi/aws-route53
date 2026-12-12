@@ -26,7 +26,7 @@ resource "aws_lb_target_group" "app" {
     enabled             = true
     protocol            = "HTTP"
     port                = "traffic-port"
-    path                = var.use_region_info_page ? "/health" : "/"
+    path                = (var.use_region_info_page || var.enable_waf_monitor) ? "/health" : "/"
     matcher             = "200-399"
     interval            = var.health_check_interval
     timeout             = var.health_check_timeout
@@ -86,7 +86,7 @@ resource "aws_lb_target_group" "alb" {
     enabled             = true
     protocol            = "HTTP"
     port                = "traffic-port"
-    path                = var.use_region_info_page ? "/health" : "/"
+    path                = (var.use_region_info_page || var.enable_waf_monitor) ? "/health" : "/"
     matcher             = "200-399"
     interval            = var.health_check_interval
     timeout             = var.health_check_timeout

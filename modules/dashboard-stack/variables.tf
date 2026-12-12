@@ -119,6 +119,26 @@ variable "region_label" {
   default     = ""
 }
 
+variable "enable_waf_monitor" {
+  description = "When true, render templates/waf-monitor-userdata.sh.tftpl with a live AWS WAFv2 rule monitor UI."
+  type        = bool
+  default     = false
+}
+
+variable "waf_monitor_config" {
+  description = "AWS WAFv2 metadata passed to the live monitor Dashboard UI when enable_waf_monitor is true."
+  type = object({
+    web_acl_name      = string
+    web_acl_arn       = string
+    log_group_name    = string
+    rate_limit_metric = string
+    common_metric     = string
+    known_bad_metric  = string
+    sqli_metric       = string
+  })
+  default = null
+}
+
 variable "health_check_interval" {
   description = "ALB/NLB target group health check interval in seconds (5-300). Lower values speed up failover detection."
   type        = number

@@ -1,3 +1,9 @@
+data "aws_region" "current" {}
+
+locals {
+  use_waf_monitor = var.enable_waf_monitor && var.waf_monitor_config != null
+}
+
 resource "aws_instance" "dashboard" {
   ami                    = data.aws_ssm_parameter.al2023_ami.insecure_value
   instance_type          = var.instance_type
@@ -6,17 +12,28 @@ resource "aws_instance" "dashboard" {
   iam_instance_profile   = var.iam_instance_profile_name
   key_name               = var.key_name
 
-  user_data = var.use_region_info_page ? templatefile("${path.module}/templates/region-info-userdata.sh.tftpl", {
+  user_data = local.use_waf_monitor ? null : (
+    var.use_region_info_page ? templatefile("${path.module}/templates/region-info-userdata.sh.tftpl", {
+      service_name = "dashboard-service"
+      app_port     = var.app_port
+      region_label = var.region_label
+      environment  = var.app_environment
+      }) : templatefile("${path.module}/templates/app-userdata.sh.tftpl", {
+      service_name = "dashboard-service"
+      app_port     = var.app_port
+      download_url = var.app_download_url
+      environment  = var.app_environment
+    })
+  )
+
+  user_data_base64 = local.use_waf_monitor ? base64gzip(replace(templatefile("${path.module}/templates/waf-monitor-userdata.sh.tftpl", {
     service_name = "dashboard-service"
     app_port     = var.app_port
     region_label = var.region_label
+    aws_region   = data.aws_region.current.region
+    waf_config   = var.waf_monitor_config
     environment  = var.app_environment
-    }) : templatefile("${path.module}/templates/app-userdata.sh.tftpl", {
-    service_name = "dashboard-service"
-    app_port     = var.app_port
-    download_url = var.app_download_url
-    environment  = var.app_environment
-  })
+  }), "\r\n", "\n")) : null
   user_data_replace_on_change = true
 
   metadata_options {
