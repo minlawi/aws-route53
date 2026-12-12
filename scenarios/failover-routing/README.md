@@ -9,7 +9,7 @@ Tests **Active-Passive Route 53 Failover Routing** across two AWS Regions (`ap-s
 - **100% local performance on normal days:** All traffic stays in the Primary Region (`ap-southeast-1`) while healthy — zero cross-region latency or TGW peering data transfer.
 - **Automatic Disaster Recovery (DR):** When the Primary Counting ALB has no healthy targets (`evaluate_target_health = true`), Route 53 automatically switches DNS to the Secondary Counting ALB (`ap-northeast-1`).
 - **Automatic Failback:** Once Primary recovers and passes ALB health checks (`5s` interval × `2`), Route 53 automatically routes traffic back to Primary.
-- **Synced counter during failover:** Uses a `PAY_PER_REQUEST` DynamoDB Global Table via free Gateway VPC Endpoints so the count continues seamlessly when traffic shifts to Secondary.
+- **Synced counter during failover:** Uses a `PAY_PER_REQUEST` DynamoDB Global Table via DynamoDB Gateway VPC Endpoints so the count continues seamlessly when traffic shifts to Secondary.
 
 ## Least-Privilege Security Group Matrix
 Every VPC locks down its default Security Group (`aws_default_security_group` with zero rules) and uses standalone `aws_vpc_security_group_*_rule` resources:

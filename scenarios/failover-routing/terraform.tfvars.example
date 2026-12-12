@@ -36,7 +36,7 @@ counting_secondary_private_subnet_cidrs = ["10.40.11.0/24", "10.40.12.0/24"]
 tgw_amazon_side_asn           = 64512
 secondary_tgw_amazon_side_asn = 64513 # Must be distinct from tgw_amazon_side_asn
 
-enable_synced_counter = true # Uses PAY_PER_REQUEST DynamoDB Global Table (~$0 lab cost)
+enable_synced_counter = true # Uses PAY_PER_REQUEST DynamoDB Global Table
 
 #------------------------------------------------------------------------------
 # 3. Least-Privilege Public NLB Ingress
