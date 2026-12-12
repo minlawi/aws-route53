@@ -38,7 +38,7 @@ secondary_tgw_amazon_side_asn = 64513 # Must be distinct from tgw_amazon_side_as
 
 counting_v1_weight    = 80   # Relative weight (0-255): 80/(80+20) = 80%
 counting_v2_weight    = 20   # Relative weight (0-255): 20/(80+20) = 20%
-enable_synced_counter = true # Uses PAY_PER_REQUEST DynamoDB Global Table (~$0 lab cost)
+enable_synced_counter = true # Uses PAY_PER_REQUEST DynamoDB Global Table
 
 #------------------------------------------------------------------------------
 # 3. Optional Overrides (uncomment to customize defaults)

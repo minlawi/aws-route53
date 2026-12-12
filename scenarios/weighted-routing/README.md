@@ -9,7 +9,7 @@ Tests **Route 53 Weighted Routing** across two AWS Regions (`ap-southeast-1` 80%
 - **Safe traffic splitting (80/20):** Splits traffic between Singapore (`counting-v1`, weight `80`) and Tokyo (`counting-v2`, weight `20`) in DNS with zero app changes.
 - **Instant traffic drain (`weight = 0`):** Setting `counting_v2_weight = 0` shifts 100% of traffic back to Singapore while keeping Tokyo warm. *(Note: never set **all** records to `0`, or Route 53 splits traffic equally across them.)*
 - **Internal health checks without public probes:** `evaluate_target_health = true` checks internal ALB health directly (public Route 53 probes cannot reach `10.x` private IPs).
-- **Synced counter across Regions:** Uses a `PAY_PER_REQUEST` DynamoDB Global Table via free Gateway VPC Endpoints so both Regions return a consistent, incrementing count.
+- **Synced counter across Regions:** Uses a `PAY_PER_REQUEST` DynamoDB Global Table via DynamoDB Gateway VPC Endpoints so both Regions return a consistent, incrementing count.
 
 ## Least-Privilege Security Group Matrix
 Every VPC locks down its default Security Group (`aws_default_security_group` with zero rules) and uses standalone `aws_vpc_security_group_*_rule` resources:
@@ -26,7 +26,7 @@ Every VPC locks down its default Security Group (`aws_default_security_group` wi
 
 ## Key Fixes in This Lab
 - **Synced counter + `/health` endpoint:** Replaced the in-memory demo binary with a stateless Python + DynamoDB Global Table service so counts stay synced across Regions and ALB health checks don't increment the counter.
-- **Free DynamoDB Gateway VPC Endpoint:** Keeps EC2-to-DynamoDB traffic local and private off the NAT Gateway; AWS replicates cross-region privately over the AWS Backbone.
+- **DynamoDB Gateway VPC Endpoint:** Keeps EC2-to-DynamoDB traffic local and private off the NAT Gateway; AWS replicates cross-region privately over the AWS Backbone.
 - **Greenfield plan fix (`attach_to_role`):** Added a static boolean in `modules/dynamodb-global-table` so `count` resolves cleanly at plan time before IAM roles exist.
 - **Faster failover detection:** Tuned ALB health checks to `5s` interval / `2s` timeout / `2` thresholds (10s detection, ~40–70s total with Route 53's 60s ELB Alias TTL).
 - **AWS SG description & first-time IAM notes:** Avoided `<` and `>` in SG rule descriptions and noted the one-time propagation delay on `AWSServiceRoleForDynamoDBReplication`.
