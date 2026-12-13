@@ -22,7 +22,7 @@ terraform/
 │   └── weighted-routing.png     # Architecture diagram for Phase 2
 ├── modules/
 │   ├── counting-stack/          # Counting VPC, private subnets, internal ALB, EC2, optional DynamoDB endpoint
-│   ├── dashboard-stack/         # Dashboard VPC, public/private subnets, IGW, NAT GW, Public NLB -> Internal ALB -> EC2
+│   ├── dashboard-stack/         # Dashboard VPC, public/private subnets, IGW, NAT GW, Public NLB -> Internal ALB -> EC2 (+ optional WAF monitor UI)
 │   ├── dynamodb-global-table/   # Multi-region DynamoDB Global Table + EC2 IAM read/write policy
 │   ├── iam-ssm/                 # Shared IAM role and instance profile for SSM Session Manager
 │   ├── public-dns/              # Route 53 Public Hosted Zone + automated Cloudflare NS delegation
@@ -63,7 +63,7 @@ terraform/
 | **Amazon EC2 (Amazon Linux 2023) & `.tftpl` User Data** | Private `t3.micro` compute instances | Runs the Dashboard (`:9002`) and Counting (`:9001`) services | Configured with IMDSv2, encrypted `gp3` volumes, and startup scripts (HashiCorp binaries, synced `boto3` service in Phases 2–3, latency/region UI in Phases 4–5, or live WAF monitor UI in Phase 6) |
 | **AWS WAFv2 & KMS-Encrypted CloudWatch Logs** *(Phase 6)* | Regional Layer 7 web application firewall | Blocks SQLi, XSS, path traversal, bad bots, known exploits, and per-IP HTTP floods | Attached to the Internal Dashboard ALB (client IPs preserved by the Public NLB); writes header-redacted logs to a KMS-encrypted `aws-waf-logs-*` log group |
 | **Amazon DynamoDB Global Table & Gateway VPC Endpoints** *(Phases 2–3)* | Serverless multi-region NoSQL table + private VPC endpoint | Keeps the counter value synced across Regions without routing DB traffic through NAT | Counting EC2s read/write locally via DynamoDB Gateway VPC Endpoints; AWS replicates updates privately across Regions |
-| **AWS IAM & SSM Session Manager** | Instance roles + remote shell service | Lets you connect and run test commands without SSH keys, public IPs, or bastion hosts | Attached to every EC2 instance; outputs ready-to-use `aws ssm` commands |
+| **AWS IAM & SSM Session Manager** | Instance roles + remote shell service | Lets you connect and run test commands without SSH keys, public IPs, or bastion hosts | Attached to every EC2 instance; adds scoped DynamoDB access in Phases 2–3 and scoped read-only WAF/CloudWatch Logs/KMS access for the live monitor UI in Phase 6 |
 
 ### Why NLB, Transit Gateway, and Route 53?
 | Service | Problem it solves | Benefit |
@@ -88,7 +88,7 @@ terraform/
 | Phase&nbsp;3 | Failover Routing | Active-passive cross-region failover (`PRIMARY` to `SECONDARY`) over TGW Peering with strict least-privilege Security Groups | Completed | [failover&#8209;routing](scenarios/failover-routing/) |
 | Phase&nbsp;4 | Latency-Based Routing | Multi-region public Route 53 Latency routing (Cloudflare NS delegation) to regional Public NLBs sharing one Counting VPC over TGW Peering | Completed | [latency&#8209;routing](scenarios/latency-routing/) |
 | Phase&nbsp;5 | Geolocation Routing | Multi-region public Route 53 Geolocation routing (`SG`, `US`, and `*` Default) to regional Public NLBs sharing one Counting VPC over TGW Peering | Completed | [geolocation&#8209;routing](scenarios/geolocation-routing/) |
-| Phase&nbsp;6 | AWS WAF Protection | Regional AWS WAFv2 Web ACL attached to the Internal ALB (Managed Rules, rate limiting, SQLi protection, encrypted logs) | Completed | [waf&#8209;protection](scenarios/waf-protection/) |
+| Phase&nbsp;6 | AWS WAF Protection | Regional AWS WAFv2 Web ACL on Internal ALB (Managed Rules, per-IP rate limiting, KMS-encrypted logs, live 4-rule UI monitor) | Completed | [waf&#8209;protection](scenarios/waf-protection/) |
 | Phase&nbsp;7 | Squid Egress Proxy | Centralized outbound Layer 7 domain filtering via a Squid forward proxy behind an Internal NLB (`TCP/3128`) over Transit Gateway | Planned | TBD |
 | Phase&nbsp;8 | GWLB + Suricata IDS/IPS | Single-region full 3-way inline inspection (Ingress, East-West, Egress) via GWLB, Ubuntu Suricata, shared Inspection NAT GW, and CloudWatch Logs | Planned | TBD |
 | Phase&nbsp;9 | GWLB + gwlbtun Firewall | Extends Phase 8 with `gwlbtun` GENEVE decapsulation for per-GWLBE virtual interfaces, inner-packet `iptables` filtering, and TCP RST rejection | Planned | TBD |
