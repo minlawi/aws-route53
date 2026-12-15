@@ -3,23 +3,7 @@
 Tests **Public Route 53 Geolocation Routing** across two AWS Regions (`ap-southeast-1` for `SG`, `us-east-1` for `US`, plus the mandatory `*` Default record) using **automated Cloudflare `NS` subdomain delegation** (`geo.<parent_domain>`), with both regional Dashboards sharing one **Counting VPC** (`10.30.0.0/16`) over **Inter-Region Transit Gateway Peering**.
 
 ## Architecture
-```text
-Internet User ─► Cloudflare (parent_domain) ─(4 NS records)─► AWS Route 53 (geo.<parent_domain>)
-                                                                 │
-                     ┌──── Geolocation Policy ───────────────────┴─────────────────────────────┐
-                     │ Country = SG                              │ Country = US & * (Default)  │
-                     ▼                                           ▼                             │
-        [Primary: ap-southeast-1]                   [Secondary: us-east-1]
-        Public NLB (TCP/80)                         Public NLB (TCP/80)
-          └─► Internal ALB (:80) ─► Dashboard (:9002) └─► Internal ALB (:80) ─► Dashboard (:9002)
-                                       │                                              │
-                                       ▼                                              ▼
-                                 [Primary TGW (64512)] ◄══════(TGW Peering)══════► [Secondary TGW (64513)]
-                                       │
-                                       ▼
-                        [Counting VPC (10.30.0.0/16, ap-southeast-1)]
-                        Internal ALB (:9001) ─► Counting EC2 (:9001)
-```
+![Geolocation Routing Architecture](../../assets/geolocation-routing.png)
 
 - **All ALBs remain strictly internal-facing** (`Public NLB -> Internal ALB -> Private EC2`).
 - **Shared Counting backend:** Both regional Dashboards resolve `counting.<private_zone_name>` via the Private Hosted Zone and reach the shared Counting ALB over TGW / TGW Peering.
