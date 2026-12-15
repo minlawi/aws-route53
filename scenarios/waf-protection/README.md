@@ -3,18 +3,7 @@
 Single-region lab (`ap-southeast-1`) demonstrating **Layer 7 protection with AWS WAFv2** attached to the **Internal Dashboard ALB**, while keeping the Public NLB at Layer 4 and preserving real client IP addresses end to end.
 
 ## Architecture
-```text
-Internet User
-  │
-  ▼ (TCP/80 - client IP preserved)
-Public NLB (10.10.1.0/24)
-  │
-  ▼ (HTTP/80 inspected by Regional AWS WAFv2 Web ACL)
-Internal Dashboard ALB (10.10.11.0/24, 10.10.12.0/24) ──► KMS-Encrypted CloudWatch Logs (aws-waf-logs-*)
-  │
-  ▼ (Allowed requests only, HTTP/9002)
-Dashboard App EC2 (:9002) ──► Transit Gateway ──► Counting Internal ALB (:9001) ──► Counting App EC2 (:9001)
-```
+![WAF Protection Architecture](../../assets/waf-protection.png)
 
 ## What This Scenario Solves
 - **Why WAF sits on the Internal ALB (not the Public NLB):** AWS WAF operates at Layer 7 (HTTP/HTTPS) and attaches to an Application Load Balancer, CloudFront, API Gateway, or AppSync — not a Layer 4 Network Load Balancer.
@@ -22,7 +11,7 @@ Dashboard App EC2 (:9002) ──► Transit Gateway ──► Counting Internal 
 - **Layer 7 inspection:** Blocks SQL injection (`SQLi`), Cross-Site Scripting (`XSS`), path traversal (`LFI`), bad-bot scanners (`nikto`), Log4j/Java RCE patterns, and HTTP request floods before they ever reach the Dashboard EC2 instance.
 - **Built-in Live 4-Rule WAF Monitor:** The Dashboard UI (`enable_waf_monitor = true`) polls `/health/waf-monitor` every 4 seconds (exempted from `RateLimitPerIP` via `waf_rate_limit_exempt_uri_prefix = "/health"`), combining `wafv2:GetSampledRequests` with KMS-encrypted CloudWatch Logs (`aws-waf-logs-*`) so you can watch all 4 rule counters, recent events, and 1-click attack tests live.
 
-## WAF Web ACL Rules & WCU Summary
+## WAF Web ACL Rules & What Each Rule Protects
 The reusable [waf-regional](../../modules/waf-regional/) module creates a Regional Web ACL (`default_action = Allow`) using **1,102 / 5,000 WCUs**:
 
 | Priority | Rule | WCUs | Action (`count_mode_only = false`) | Purpose |
@@ -31,6 +20,11 @@ The reusable [waf-regional](../../modules/waf-regional/) module creates a Region
 | `20` | `AWSManagedRulesCommonRuleSet` | `700` | Group actions (`Block`) | OWASP baseline: XSS, LFI/RFI, SSRF, bad-bot User-Agents |
 | `30` | `AWSManagedRulesKnownBadInputsRuleSet` | `200` | Group actions (`Block`) | Log4j RCE, Java deserialization RCE, `Host: localhost`, `/WEB-INF` |
 | `40` | `AWSManagedRulesSQLiRuleSet` | `200` | Group actions (`Block`) | SQL injection in query strings, URI paths, bodies, and headers |
+
+- **`RateLimitPerIP` (`Priority 10`, `2 WCUs`):** Counts requests per preserved client IP over a `60`-second sliding window. When a single IP sends more than `50` requests in `60` seconds, AWS WAF throttles excess traffic with **`HTTP 429` (Too Many Requests)** to protect the backend from HTTP floods and brute-force bursts (`/health*` is exempted so health checks and the live monitor stay online).
+- **`AWSManagedRulesCommonRuleSet` (`Priority 20`, `700 WCUs`):** AWS's core OWASP baseline rule group. Blocks Cross-Site Scripting (`XSS`), Local/Remote File Inclusion and path traversal (`../../etc/passwd`), SSRF attempts against EC2 instance metadata (`169.254.169.254`), oversized request bodies/headers, missing `User-Agent` headers, and known vulnerability scanner bots (`nikto`, `nmap`) with **`HTTP 403`**.
+- **`AWSManagedRulesKnownBadInputsRuleSet` (`Priority 30`, `200 WCUs`):** Virtual-patches known exploit signatures and dangerous inputs before requests reach your app — including **Log4Shell (`Log4JRCE`)**, Java/Spring deserialization RCE payloads, `Host: localhost` header spoofing, and sensitive server paths such as `/WEB-INF/web.xml` with **`HTTP 403`**.
+- **`AWSManagedRulesSQLiRuleSet` (`Priority 40`, `200 WCUs`):** Inspects query strings, URI paths, request bodies, cookies, and headers for SQL injection payloads (such as `' OR '1'='1` or `UNION SELECT`) and blocks database extraction or authentication-bypass attempts with **`HTTP 403`**.
 
 ## Least-Privilege Security Group Matrix
 Every VPC locks down its default Security Group (`aws_default_security_group` with zero rules) and uses standalone `aws_vpc_security_group_*_rule` resources:
@@ -67,36 +61,17 @@ terraform plan -out tfplan
 terraform apply tfplan
 ```
 
-## Verify (3 Simple Test Cases)
-Allow 2–3 minutes after `terraform apply` for EC2 bootstrap (`python3-boto3`) and target health checks. You can run these tests either with the **1-Click WAF Rule Tester** buttons directly on `dashboard_url` (watching the live 4-rule table update every 4 seconds) or via PowerShell `curl.exe`:
+## Verify from Dashboard URL
+Allow 2–3 minutes after `terraform apply` for EC2 bootstrap (`python3-boto3`) and target health checks, then open `dashboard_url` (`terraform output dashboard_url`) in your browser:
 
-### Test Case 1 — Managed Rules Exploit Blocking (`HTTP 403`)
-1. Open `dashboard_url` in your browser (or click **`Normal Request (200)`** / run `testing_commands["1_normal_request_200"]`) and confirm **`HTTP 200 OK`** with a live incrementing counter and your preserved Client IP.
-2. Trigger each exploit test via the **1-Click WAF Rule Tester** buttons in the browser or PowerShell `curl.exe` from `terraform output testing_commands`:
-   - **SQL Injection (`AWSManagedRulesSQLiRuleSet`):** `curl.exe -i "http://<nlb-dns>/?id=1'%20OR%20'1'='1"` -> **`403 Forbidden`**
-   - **Path Traversal / LFI (`AWSManagedRulesCommonRuleSet`):** `curl.exe -i "http://<nlb-dns>/?file=../../etc/passwd"` -> **`403 Forbidden`**
-   - **Bad Bot Scanner (`AWSManagedRulesCommonRuleSet`):** `curl.exe -i -A "nikto" "http://<nlb-dns>/"` -> **`403 Forbidden`**
-   - **Known Bad Input (`AWSManagedRulesKnownBadInputsRuleSet`):** `curl.exe -i "http://<nlb-dns>/WEB-INF/web.xml"` -> **`403 Forbidden`**
-3. Confirm each rule's **Blocked** counter increments on the Live AWS WAFv2 Rule Monitor table.
-
-### Test Case 2 — Per-Client-IP Rate Limiting (`HTTP 429`)
-1. Click **`Flood x55 (429)`** in the browser UI, or run `testing_commands["5_rate_limit_flood_429"]` in PowerShell (60 rapid requests):
-   ```powershell
-   1..60 | ForEach-Object { curl.exe -s -o NUL -w "%{http_code} " "http://<nlb-dns>/" }
-   ```
-2. Confirm initial requests return `200` and once your client IP crosses `50` requests in `60s`, AWS WAF returns **`429`** (Too Many Requests) while `/health/waf-monitor` keeps updating live.
-3. Wait ~60–90 seconds without sending requests to `/` so `200 OK` recovers automatically, then click **`Reset Counters`** on the Dashboard UI if you want to clear the scoreboard back to `0`.
-
-### Test Case 3 — KMS-Encrypted WAF Logs & Header Redaction
-1. Send one blocked request with dummy sensitive headers:
-   ```powershell
-   curl.exe -i -H "Authorization: Bearer secret-token" -H "Cookie: session=abc123" "http://<nlb-dns>/?id=1'%20OR%20'1'='1"
-   ```
-2. Check the **Recent WAF Events** table on `dashboard_url` (confirm the **Redacted** column shows `authorization, cookie`), or inspect the CloudWatch Logs directly in PowerShell or the AWS Console (`demo-waf-web-acl` -> **Rules** / **Logging and metrics**):
-   ```powershell
-   aws logs filter-log-events --profile <your-aws-cli-profile> --region ap-southeast-1 --log-group-name aws-waf-logs-demo-waf --max-items 5
-   ```
-   Confirm `"action": "BLOCK"`, `"terminatingRuleId"`, your preserved `"clientIp"`, and `"value": "REDACTED"` for `authorization` and `cookie`.
+1. Confirm the top card shows **Counting: Connected**, a live incrementing counter, and your preserved **Client IP**.
+2. Use the built-in **1-Click WAF Rule Tester (Browser)** bar directly on the Dashboard page to test every rule and watch the **Live AWS WAFv2 Rule Monitor** scoreboard and **Recent WAF Events** table update automatically every 4 seconds:
+   - **`Normal Request (200)`** -> Allowed (`HTTP 200`), increments the **Allowed** count.
+   - **`SQL Injection (403)`** -> Blocked (`HTTP 403`) by **`AWSManagedRulesSQLiRuleSet`**.
+   - **`Path Traversal (403)`** -> Blocked (`HTTP 403`) by **`AWSManagedRulesCommonRuleSet`**.
+   - **`/WEB-INF (403)`** -> Blocked (`HTTP 403`) by **`AWSManagedRulesKnownBadInputsRuleSet`**.
+   - **`Flood x55 (429)`** -> Sends 55 rapid requests and triggers **`HTTP 429`** via **`RateLimitPerIP`** once your IP crosses `50` requests in `60s`, while the live monitor continues updating via `/health/waf-monitor`.
+3. Rate-limited IPs automatically recover after ~60–90 seconds without requests to `/`. Click **`Reset Counters`** on the Dashboard UI to clear the monitor window back to `0` (logs are also viewable in CloudWatch Logs under `aws-waf-logs-demo-waf` with `authorization` and `cookie` headers redacted).
 
 ## Cleanup
 ```powershell
