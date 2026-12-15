@@ -17,8 +17,10 @@ Counting VPC internet egress ─► Transit Gateway ─► Dashboard VPC ─► 
 terraform/
 ├── assets/
 │   ├── failover-routing.png     # Architecture diagram for Phase 3
+│   ├── geolocation-routing.png  # Architecture diagram for Phase 5
 │   ├── latency-routing.png      # Architecture diagram for Phase 4
 │   ├── simple-routing.png       # Architecture diagram for Phase 1
+│   ├── waf-protection.png       # Architecture diagram for Phase 6
 │   └── weighted-routing.png     # Architecture diagram for Phase 2
 ├── modules/
 │   ├── counting-stack/          # Counting VPC, private subnets, internal ALB, EC2, optional DynamoDB endpoint
