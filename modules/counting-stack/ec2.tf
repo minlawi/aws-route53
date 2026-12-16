@@ -17,12 +17,23 @@ resource "aws_instance" "counting" {
       aws_region          = data.aws_region.current.region
       environment         = var.app_environment
     })
-    : templatefile("${path.module}/templates/app-userdata.sh.tftpl", {
-      service_name = "counting-service"
-      app_port     = var.app_port
-      download_url = var.app_download_url
-      environment  = var.app_environment
-    })
+    : (
+      var.egress_proxy_url != null
+      ? replace(templatefile("${path.module}/templates/app-proxy-userdata.sh.tftpl", {
+        service_name = "counting-service"
+        app_port     = var.app_port
+        download_url = var.app_download_url
+        proxy_url    = var.egress_proxy_url
+        no_proxy     = var.egress_no_proxy
+        environment  = var.app_environment
+      }), "\r\n", "\n")
+      : templatefile("${path.module}/templates/app-userdata.sh.tftpl", {
+        service_name = "counting-service"
+        app_port     = var.app_port
+        download_url = var.app_download_url
+        environment  = var.app_environment
+      })
+    )
   )
   user_data_replace_on_change = true
 

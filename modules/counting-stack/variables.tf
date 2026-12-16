@@ -49,6 +49,18 @@ variable "app_environment" {
   default     = {}
 }
 
+variable "egress_proxy_url" {
+  description = "Optional outbound HTTP/HTTPS forward proxy URL (e.g. http://proxy.internal.example.com:3128). Leave null for direct NAT egress."
+  type        = string
+  default     = null
+}
+
+variable "egress_no_proxy" {
+  description = "Comma-separated hosts/domains bypassed by egress_proxy_url."
+  type        = string
+  default     = "169.254.169.254,localhost,127.0.0.1"
+}
+
 variable "allow_all_egress" {
   description = "Allow all outbound traffic from the Counting app instance. Set false to lock down egress via custom_egress_rules."
   type        = bool

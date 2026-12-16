@@ -110,6 +110,8 @@ resource "aws_vpc_security_group_egress_rule" "app_to_upstream" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "app_https" {
+  count = var.allow_direct_https_egress ? 1 : 0
+
   security_group_id = aws_security_group.app.id
   description       = "HTTPS egress via NAT (bootstrap, package repos, SSM)"
   ip_protocol       = "tcp"

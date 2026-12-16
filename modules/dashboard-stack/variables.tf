@@ -139,6 +139,30 @@ variable "waf_monitor_config" {
   default = null
 }
 
+variable "squid_stats_url" {
+  description = "Optional Squid stats endpoint URL (e.g. http://10.10.11.x:3129/stats) to display a live Squid egress monitor alongside the WAF monitor."
+  type        = string
+  default     = null
+}
+
+variable "squid_proxy_url" {
+  description = "Optional Squid forward proxy URL (e.g. http://proxy.internal.example.com:3128) used by Dashboard EC2 outbound traffic and 1-click Squid tester."
+  type        = string
+  default     = null
+}
+
+variable "squid_no_proxy" {
+  description = "Comma-separated hosts/domains bypassed by squid_proxy_url."
+  type        = string
+  default     = "169.254.169.254,localhost,127.0.0.1"
+}
+
+variable "allow_direct_https_egress" {
+  description = "Allow direct TCP/443 -> 0.0.0.0/0 egress from Dashboard App SG. Set false when routing all outbound traffic through Squid."
+  type        = bool
+  default     = true
+}
+
 variable "health_check_interval" {
   description = "ALB/NLB target group health check interval in seconds (5-300). Lower values speed up failover detection."
   type        = number

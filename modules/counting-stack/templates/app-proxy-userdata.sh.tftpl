@@ -1,0 +1,91 @@
+#!/bin/bash
+# Rendered by Terraform templatefile(). Configures OS, dnf, SSM agent, and the
+# counting-service systemd unit to route outbound HTTP/HTTPS via Squid proxy.
+set -euxo pipefail
+
+SERVICE_NAME="${service_name}"
+APP_PORT="${app_port}"
+DOWNLOAD_URL="${download_url}"
+PROXY_URL="${proxy_url}"
+NO_PROXY_LIST="${no_proxy}"
+
+export http_proxy="$PROXY_URL"
+export https_proxy="$PROXY_URL"
+export HTTP_PROXY="$PROXY_URL"
+export HTTPS_PROXY="$PROXY_URL"
+export no_proxy="$NO_PROXY_LIST"
+export NO_PROXY="$NO_PROXY_LIST"
+
+cat > /etc/profile.d/proxy.sh <<EOF
+export http_proxy="$PROXY_URL"
+export https_proxy="$PROXY_URL"
+export HTTP_PROXY="$PROXY_URL"
+export HTTPS_PROXY="$PROXY_URL"
+export no_proxy="$NO_PROXY_LIST"
+export NO_PROXY="$NO_PROXY_LIST"
+EOF
+chmod 0644 /etc/profile.d/proxy.sh
+
+grep -q '^proxy=' /etc/dnf/dnf.conf || echo "proxy=$PROXY_URL" >> /etc/dnf/dnf.conf
+
+mkdir -p /etc/systemd/system/amazon-ssm-agent.service.d
+cat > /etc/systemd/system/amazon-ssm-agent.service.d/override.conf <<EOF
+[Service]
+Environment="http_proxy=$PROXY_URL"
+Environment="https_proxy=$PROXY_URL"
+Environment="HTTP_PROXY=$PROXY_URL"
+Environment="HTTPS_PROXY=$PROXY_URL"
+Environment="no_proxy=$NO_PROXY_LIST"
+Environment="NO_PROXY=$NO_PROXY_LIST"
+EOF
+systemctl daemon-reload
+systemctl restart amazon-ssm-agent || true
+
+# Wait for Squid proxy + TGW + Private DNS to become reachable before dnf/curl.
+for i in $(seq 1 120); do
+  if curl -fsS -I --max-time 5 -o /dev/null https://github.com; then
+    break
+  fi
+  sleep 5
+done
+
+# Restart SSM agent once Squid is confirmed reachable so registration succeeds immediately.
+systemctl restart amazon-ssm-agent || true
+
+command -v unzip >/dev/null 2>&1 || dnf install -y unzip
+
+WORKDIR=$(mktemp -d)
+curl -fsSL --retry 30 --retry-delay 10 --retry-all-errors -o "$WORKDIR/app.zip" "$DOWNLOAD_URL"
+unzip -o "$WORKDIR/app.zip" -d "$WORKDIR/app"
+BIN=$(find "$WORKDIR/app" -type f | head -n 1)
+install -m 0755 "$BIN" "/usr/local/bin/$SERVICE_NAME"
+rm -rf "$WORKDIR"
+
+id -u "$SERVICE_NAME" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$SERVICE_NAME"
+
+cat > "/etc/systemd/system/$SERVICE_NAME.service" <<EOF
+[Unit]
+Description=${service_name}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$SERVICE_NAME
+Environment="PORT=$APP_PORT"
+Environment="HTTP_PROXY=$PROXY_URL"
+Environment="HTTPS_PROXY=$PROXY_URL"
+Environment="NO_PROXY=$NO_PROXY_LIST"
+%{ for key, value in environment ~}
+Environment="${key}=${value}"
+%{ endfor ~}
+ExecStart=/usr/local/bin/$SERVICE_NAME
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now "$SERVICE_NAME"
