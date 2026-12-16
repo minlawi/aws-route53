@@ -21,6 +21,7 @@ terraform/
 │   ├── latency-routing.png      # Architecture diagram for Phase 4
 │   ├── simple-routing.png       # Architecture diagram for Phase 1
 │   ├── squid-egress.png         # Architecture diagram for Phase 7
+│   ├── suricata-ips-ids.png     # Architecture diagram for Phase 8
 │   ├── waf-protection.png       # Architecture diagram for Phase 6
 │   └── weighted-routing.png     # Architecture diagram for Phase 2
 ├── modules/

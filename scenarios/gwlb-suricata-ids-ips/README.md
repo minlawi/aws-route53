@@ -8,6 +8,9 @@ Single-region lab (`ap-southeast-1`) combining:
 - **Outbound Squid Proxy (`TCP/3128`)** as the primary outbound HTTP/HTTPS domain allowlist control
 - **3-in-1 Dashboard UI** with **Authenticated Suricata IDS vs. IPS Testing**, WAFv2 Monitor, and Squid Egress Monitor
 
+## Architecture
+![GWLB Suricata Architecture](../../assets/suricata-ips-ids.png)
+
 ## What This Scenario Solves
 - **Full 3-way network inspection in one place:** Inspects **North-South Ingress** (Internet -> Dashboard), **East-West** (Dashboard <-> Counting), and **North-South Egress** (Squid -> Internet) through one centralized Inspection VPC (`10.30.0.0/16`) running GWLB + Ubuntu Suricata (native GENEVE `NFQUEUE`, no `gwlbtun`).
 - **Clear separation of duties:**
