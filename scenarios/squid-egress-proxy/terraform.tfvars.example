@@ -1,0 +1,66 @@
+#==============================================================================
+# Scenario 7: Squid Egress Proxy - Example Variables
+# Copy to terraform.tfvars before running plan/apply:
+#   Copy-Item terraform.tfvars.example terraform.tfvars
+#==============================================================================
+
+#------------------------------------------------------------------------------
+# 1. Required (Account & Environment)
+#------------------------------------------------------------------------------
+aws_profile  = "<your-aws-cli-profile>" # Replace with your AWS CLI profile name (e.g. "default")
+aws_region   = "ap-southeast-1"
+project_name = "demo" # 1-12 lowercase alphanumeric/hyphens
+environment  = "sqd"  # Keep distinct from other scenarios
+
+private_zone_name    = "internal.example.com" # Replace with your own private domain
+counting_record_name = "counting"
+proxy_record_name    = "proxy"
+
+tags = {
+  Owner = "<your-name>"
+}
+
+#------------------------------------------------------------------------------
+# 2. Networking & Transit Gateway
+#------------------------------------------------------------------------------
+dashboard_vpc_cidr             = "10.10.0.0/16"
+dashboard_public_subnet_cidrs  = ["10.10.1.0/24"]
+dashboard_private_subnet_cidrs = ["10.10.11.0/24", "10.10.12.0/24"]
+
+counting_vpc_cidr             = "10.30.0.0/16"
+counting_private_subnet_cidrs = ["10.30.11.0/24", "10.30.12.0/24"]
+
+tgw_amazon_side_asn = 64512
+
+#------------------------------------------------------------------------------
+# 3. Squid Egress Proxy Allowlist
+#------------------------------------------------------------------------------
+squid_proxy_port           = 3128
+squid_allowed_domains      = ["github.com", ".githubusercontent.com"]
+squid_allowed_domain_regexes = ["^al2023-repos-.*\\.amazonaws\\.com$"]
+squid_allow_ssm_endpoints  = true
+squid_stats_port           = 3129
+
+#------------------------------------------------------------------------------
+# 4. Inbound AWS WAFv2 & Live Dashboard Monitor
+#------------------------------------------------------------------------------
+enable_waf                      = true
+enable_live_monitor             = true
+waf_count_mode_only             = false
+waf_rate_limit                  = 50
+waf_rate_limit_window_sec       = 60
+waf_rate_limit_response_code    = 429
+waf_rate_limit_exempt_uri_prefix = "/health"
+waf_enable_logging              = true
+waf_log_retention_days          = 7
+waf_redacted_headers            = ["authorization", "cookie"]
+
+#------------------------------------------------------------------------------
+# 5. Optional Overrides (uncomment to customize defaults)
+#------------------------------------------------------------------------------
+# region_label               = "Singapore (WAF + Squid Egress Proxy - ap-southeast-1)"
+# nlb_allowed_ingress_cidrs  = ["0.0.0.0/0"] # Or ["<your-public-ip>/32"]
+# enable_deletion_protection = false
+# instance_type              = "t3.micro"
+# root_volume_size           = 10
+# key_name                   = null # Leave null and use SSM Session Manager

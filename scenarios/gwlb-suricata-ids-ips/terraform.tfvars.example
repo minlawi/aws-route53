@@ -1,0 +1,71 @@
+#==============================================================================
+# Scenario 8: GWLB + Suricata Hybrid IDS/IPS + WAF + Squid - Example Variables
+# Copy to terraform.tfvars before running plan/apply:
+#   Copy-Item terraform.tfvars.example terraform.tfvars
+#==============================================================================
+
+#------------------------------------------------------------------------------
+# 1. Required (Account, Environment & Route 53 Private DNS)
+#------------------------------------------------------------------------------
+aws_profile  = "<your-aws-cli-profile>" # Replace with your AWS CLI profile name (e.g. "default")
+aws_region   = "ap-southeast-1"
+project_name = "demo" # 1-12 lowercase alphanumeric/hyphens
+environment  = "ids"  # Keep distinct from other scenarios
+
+private_zone_name    = "internal.example.com" # Replace with your own private domain
+counting_record_name = "counting"
+proxy_record_name    = "proxy"
+
+tags = {
+  Owner = "<your-name>"
+}
+
+#------------------------------------------------------------------------------
+# 2. Networking & Transit Gateway
+#------------------------------------------------------------------------------
+dashboard_vpc_cidr                   = "10.10.0.0/16"
+dashboard_public_subnet_cidrs        = ["10.10.1.0/26", "10.10.1.64/26"]
+dashboard_private_subnet_cidrs       = ["10.10.11.0/25", "10.10.12.0/25"]
+dashboard_gwlbe_ingress_subnet_cidrs = ["10.10.20.0/28", "10.10.20.16/28"]
+
+counting_vpc_cidr             = "10.20.0.0/16"
+counting_private_subnet_cidrs = ["10.20.11.0/25", "10.20.12.0/25"]
+
+tgw_amazon_side_asn = 64512
+
+#------------------------------------------------------------------------------
+# 3. Inspection VPC (GWLB + Suricata + Regional NAT Gateway)
+#------------------------------------------------------------------------------
+inspection_vpc_cidr                   = "10.30.0.0/16"
+inspection_az_count                   = 2
+inspection_gwlbe_central_subnet_cidrs = ["10.30.10.0/28", "10.30.10.16/28"]
+inspection_tgw_attach_subnet_cidrs    = ["10.30.20.0/28", "10.30.20.16/28"]
+inspection_appliance_subnet_cidrs     = ["10.30.30.0/26", "10.30.30.64/26"]
+
+nat_gateway_mode       = "regional" # "regional" (1 Regional NAT GW) or "zonal" (1 Zonal NAT GW per AZ)
+suricata_az_count      = 1          # 1 for lab, or 2 for multi-AZ HA
+suricata_instance_type = "t3.small"
+
+#------------------------------------------------------------------------------
+# 4. Squid Egress Proxy Allowlist
+#------------------------------------------------------------------------------
+squid_proxy_port             = 3128
+squid_stats_port             = 3129
+squid_allowed_domains        = ["github.com", ".githubusercontent.com"]
+squid_allowed_domain_regexes = ["^al2023-repos-.*\\.amazonaws\\.com$"]
+
+#------------------------------------------------------------------------------
+# 5. Inbound AWS WAFv2 & CloudWatch Logs
+#------------------------------------------------------------------------------
+waf_rate_limit_requests = 100
+waf_log_retention_days  = 7
+
+#------------------------------------------------------------------------------
+# 6. Optional Overrides (uncomment to customize defaults)
+#------------------------------------------------------------------------------
+# region_label               = "Singapore (GWLB + Suricata + WAF + Squid)"
+# nlb_allowed_ingress_cidrs  = ["0.0.0.0/0"] # Or ["<your-public-ip>/32"]
+# enable_deletion_protection = false
+# instance_type              = "t3.micro"
+# root_volume_size           = 10
+# key_name                   = null # Leave null and use SSM Session Manager
