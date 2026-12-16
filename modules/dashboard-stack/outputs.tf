@@ -29,13 +29,38 @@ output "private_route_table_id" {
 }
 
 output "nat_gateway_id" {
-  description = "NAT Gateway ID."
-  value       = aws_nat_gateway.this.id
+  description = "NAT Gateway ID (null when enable_nat_gateway is false)."
+  value       = try(aws_nat_gateway.this[0].id, null)
 }
 
 output "nat_gateway_public_ip" {
-  description = "Public IP of the Dashboard NAT Gateway."
-  value       = aws_eip.nat.public_ip
+  description = "Public IP of the Dashboard NAT Gateway (null when enable_nat_gateway is false)."
+  value       = try(aws_eip.nat[0].public_ip, null)
+}
+
+output "igw_id" {
+  description = "Internet Gateway ID of the Dashboard VPC."
+  value       = aws_internet_gateway.this.id
+}
+
+output "public_subnets_by_az" {
+  description = "Map of Availability Zone to Dashboard public subnet id and cidr_block."
+  value = {
+    for cidr, s in aws_subnet.public : s.availability_zone => {
+      id         = s.id
+      cidr_block = s.cidr_block
+    }
+  }
+}
+
+output "private_subnets_by_az" {
+  description = "Map of Availability Zone to Dashboard private subnet id and cidr_block."
+  value = {
+    for cidr, s in aws_subnet.private : s.availability_zone => {
+      id         = s.id
+      cidr_block = s.cidr_block
+    }
+  }
 }
 
 output "nlb_arn" {

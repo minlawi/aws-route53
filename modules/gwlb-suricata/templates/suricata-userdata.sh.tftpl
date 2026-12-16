@@ -1,0 +1,187 @@
+#!/bin/bash
+set -euxo pipefail
+
+AWS_REGION="${aws_region}"
+LOG_GROUP_NAME="${log_group_name}"
+
+export DEBIAN_FRONTEND=noninteractive
+
+for i in $(seq 1 60); do
+  if curl -fsS -I --max-time 5 -o /dev/null https://archive.ubuntu.com; then
+    break
+  fi
+  sleep 5
+done
+
+apt-get update -y
+apt-get install -y suricata iptables python3 curl
+
+# Install Amazon CloudWatch Agent
+curl -fsSL -o /tmp/amazon-cloudwatch-agent.deb "https://amazoncloudwatch-agent.s3.amazonaws.com/ubuntu/amd64/latest/amazon-cloudwatch-agent.deb"
+dpkg -i /tmp/amazon-cloudwatch-agent.deb
+rm -f /tmp/amazon-cloudwatch-agent.deb
+
+# Suricata Hybrid (Option A) rules:
+# - IDS (alert) for controlled IDS test, Ingress test header, outbound TLS SNI, and ICMP
+# - IPS (drop) ONLY for controlled IPS test header (never disrupts normal app or Squid traffic)
+mkdir -p /etc/suricata/rules
+cat > /etc/suricata/rules/local.rules <<'RULESEOF'
+alert http any any -> any any (msg:"LAB IDS Detection Test (Allowed)"; http.header; content:"X-Suricata-Test|3a 20|IDS-DETECT-"; classtype:policy-violation; sid:9000001; rev:1;)
+drop http any any -> any any (msg:"LAB IPS Prevention Test (Blocked)"; http.header; content:"X-Suricata-Test|3a 20|IPS-BLOCK-"; classtype:policy-violation; sid:9000002; rev:1;)
+alert http any any -> any any (msg:"LAB Ingress Inspection Alert"; http.header; content:"X-Suricata-Ingress-Test"; classtype:policy-violation; sid:9000003; rev:1;)
+alert tls any any -> any any (msg:"LAB Outbound TLS SNI Observed"; tls.sni; content:"aws.amazon.com"; sid:9000004; rev:1;)
+alert icmp any any -> any any (msg:"LAB ICMP Echo Observed"; itype:8; sid:9000005; rev:1;)
+RULESEOF
+
+# Suricata config: native GENEVE decoder + NFQUEUE IPS + eve.json with payload-printable
+cat > /etc/suricata/suricata.yaml <<'YAMLEOF'
+%YAML 1.1
+---
+vars:
+  address-groups:
+    HOME_NET: "[10.10.0.0/16,10.20.0.0/16,10.30.0.0/16]"
+    EXTERNAL_NET: "any"
+  port-groups:
+    HTTP_PORTS: "80"
+
+default-log-dir: /var/log/suricata/
+default-rule-path: /etc/suricata/rules
+rule-files:
+  - local.rules
+
+decoder:
+  geneve:
+    enabled: yes
+
+stream:
+  checksum-validation: no
+
+nfq:
+  mode: accept
+  fail-open: yes
+
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      types:
+        - alert:
+            payload: yes
+            payload-printable: yes
+            packet: no
+            metadata: yes
+        - drop:
+            alerts: yes
+            flows: all
+        - tls:
+            extended: no
+YAMLEOF
+
+# Lightweight UDP/6081 GENEVE reflector (echoes untouched GENEVE packet back to GWLB ENI, no gwlbtun)
+cat > /usr/local/bin/geneve-reflector.py <<'PYEOF'
+#!/usr/bin/env python3
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("0.0.0.0", 6081))
+
+while True:
+    data, addr = sock.recvfrom(65535)
+    if data:
+        sock.sendto(data, (addr[0], 6081))
+PYEOF
+chmod 0755 /usr/local/bin/geneve-reflector.py
+
+cat > /etc/systemd/system/geneve-reflector.service <<'EOF'
+[Unit]
+Description=GWLB GENEVE UDP/6081 Reflector (No gwlbtun)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/geneve-reflector.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# GWLB HTTP/80 health check verifying Suricata, reflector, and NFQUEUE rule are active
+cat > /usr/local/bin/gwlb-health.py <<'PYEOF'
+#!/usr/bin/env python3
+import subprocess
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def healthy():
+    for svc in ("suricata", "geneve-reflector"):
+        if subprocess.run(["systemctl", "is-active", "--quiet", svc]).returncode != 0:
+            return False
+    ipt = subprocess.run(["iptables", "-C", "INPUT", "-p", "udp", "--dport", "6081", "-j", "NFQUEUE", "--queue-num", "0", "--queue-bypass"], capture_output=True)
+    return ipt.returncode == 0
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health" and healthy():
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok\n")
+        else:
+            self.send_response(503); self.end_headers(); self.wfile.write(b"unhealthy\n")
+    def log_message(self, format, *args): return
+
+ThreadingHTTPServer(("0.0.0.0", 80), H).serve_forever()
+PYEOF
+chmod 0755 /usr/local/bin/gwlb-health.py
+
+cat > /etc/systemd/system/gwlb-health.service <<'EOF'
+[Unit]
+Description=GWLB HTTP/80 Health Check Service
+After=suricata.service geneve-reflector.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/gwlb-health.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Override Suricata systemd unit to run foreground inline NFQUEUE (-q 0) mode
+mkdir -p /etc/systemd/system/suricata.service.d
+cat > /etc/systemd/system/suricata.service.d/nfq.conf <<'EOF'
+[Service]
+Type=simple
+PIDFile=
+ExecStart=
+ExecStart=/usr/bin/suricata -c /etc/suricata/suricata.yaml -q 0
+EOF
+
+# Steering rule: send all incoming GWLB GENEVE UDP/6081 packets through Suricata NFQUEUE 0
+iptables -C INPUT -p udp --dport 6081 -j NFQUEUE --queue-num 0 --queue-bypass 2>/dev/null || \
+  iptables -I INPUT 1 -p udp --dport 6081 -j NFQUEUE --queue-num 0 --queue-bypass
+
+# CloudWatch Agent config to ship Suricata eve.json
+cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<EOF
+{
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          {
+            "file_path": "/var/log/suricata/eve.json",
+            "log_group_name": "$LOG_GROUP_NAME",
+            "log_stream_name": "{instance_id}",
+            "retention_in_days": 7
+          }
+        ]
+      }
+    }
+  }
+}
+EOF
+
+systemctl daemon-reload
+systemctl enable --now suricata geneve-reflector gwlb-health
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json

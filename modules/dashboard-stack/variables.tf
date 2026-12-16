@@ -163,6 +163,27 @@ variable "allow_direct_https_egress" {
   default     = true
 }
 
+variable "enable_nat_gateway" {
+  description = "Create a NAT Gateway in the first public subnet and a 0.0.0.0/0 -> NAT route on the private route table."
+  type        = bool
+  default     = true
+}
+
+variable "enable_public_route_table_associations" {
+  description = "Associate Dashboard public subnets with the default public route table (set false when wiring per-AZ Ingress GWLBE route tables)."
+  type        = bool
+  default     = true
+}
+
+variable "suricata_monitor_config" {
+  description = "Optional Suricata CloudWatch Logs and authenticated test token config for the 3-in-1 Dashboard UI."
+  type = object({
+    log_group_name = string
+    test_token     = string
+  })
+  default = null
+}
+
 variable "health_check_interval" {
   description = "ALB/NLB target group health check interval in seconds (5-300). Lower values speed up failover detection."
   type        = number

@@ -1,0 +1,471 @@
+#!/bin/bash
+set -euxo pipefail
+
+SERVICE_NAME="${service_name}"
+APP_PORT="${app_port}"
+PROXY_URL="${squid_proxy_url}"
+NO_PROXY_LIST="${squid_no_proxy}"
+
+if [ -n "$PROXY_URL" ]; then
+  export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL" no_proxy="$NO_PROXY_LIST" NO_PROXY="$NO_PROXY_LIST"
+  printf 'export http_proxy="%s"\nexport https_proxy="%s"\nexport HTTP_PROXY="%s"\nexport HTTPS_PROXY="%s"\nexport no_proxy="%s"\nexport NO_PROXY="%s"\n' "$PROXY_URL" "$PROXY_URL" "$PROXY_URL" "$PROXY_URL" "$NO_PROXY_LIST" "$NO_PROXY_LIST" > /etc/profile.d/proxy.sh
+  chmod 0644 /etc/profile.d/proxy.sh
+  grep -q '^proxy=' /etc/dnf/dnf.conf || echo "proxy=$PROXY_URL" >> /etc/dnf/dnf.conf
+  mkdir -p /etc/systemd/system/amazon-ssm-agent.service.d
+  printf '[Service]\nEnvironment="http_proxy=%s"\nEnvironment="https_proxy=%s"\nEnvironment="HTTP_PROXY=%s"\nEnvironment="HTTPS_PROXY=%s"\nEnvironment="no_proxy=%s"\nEnvironment="NO_PROXY=%s"\n' "$PROXY_URL" "$PROXY_URL" "$PROXY_URL" "$PROXY_URL" "$NO_PROXY_LIST" "$NO_PROXY_LIST" > /etc/systemd/system/amazon-ssm-agent.service.d/override.conf
+  systemctl daemon-reload
+  systemctl restart amazon-ssm-agent || true
+fi
+
+for i in $(seq 1 90); do curl -fsS -I --max-time 5 -o /dev/null https://aws.amazon.com && break; sleep 5; done
+[ -n "$PROXY_URL" ] && systemctl restart amazon-ssm-agent || true
+dnf install -y python3-boto3
+
+cat > "/usr/local/bin/$SERVICE_NAME" <<'PYEOF'
+#!/usr/bin/env python3
+import datetime, hmac, html, json, os, re, secrets, sys, threading, time, urllib.error, urllib.parse, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+PORT = int(os.environ.get("PORT", "9002"))
+REGION_LABEL = os.environ.get("REGION_LABEL", "")
+AWS_REGION = os.environ.get("AWS_REGION", "ap-southeast-1")
+COUNTING_URL = os.environ.get("COUNTING_SERVICE_URL", "").strip()
+SQUID_STATS_URL = os.environ.get("SQUID_STATS_URL", "").strip()
+SQUID_PROXY_URL = os.environ.get("SQUID_PROXY_URL", "").strip()
+ACL_NAME = os.environ.get("WAF_WEB_ACL_NAME", "")
+ACL_ARN = os.environ.get("WAF_WEB_ACL_ARN", "")
+LOG_GROUP = os.environ.get("WAF_LOG_GROUP_NAME", "")
+SURI_LOG_GROUP = os.environ.get("SURICATA_LOG_GROUP_NAME", "").strip()
+SURI_TEST_TOKEN = os.environ.get("SURICATA_TEST_TOKEN", "").strip()
+
+RULES = [
+    {"id": "RateLimitPerIP", "priority": 10, "wcu": 2, "metric": os.environ.get("WAF_RATE_LIMIT_METRIC", ""), "purpose": "HTTP flood throttling"},
+    {"id": "AWSManagedRulesCommonRuleSet", "priority": 20, "wcu": 700, "metric": os.environ.get("WAF_COMMON_METRIC", ""), "purpose": "OWASP baseline (LFI, XSS, SSRF, bots)"},
+    {"id": "AWSManagedRulesKnownBadInputsRuleSet", "priority": 30, "wcu": 200, "metric": os.environ.get("WAF_KNOWN_BAD_METRIC", ""), "purpose": "Log4j RCE, /WEB-INF"},
+    {"id": "AWSManagedRulesSQLiRuleSet", "priority": 40, "wcu": 200, "metric": os.environ.get("WAF_SQLI_METRIC", ""), "purpose": "SQL injection"},
+]
+
+CFG = Config(retries={"total_max_attempts": 2, "mode": "adaptive"}, connect_timeout=3, read_timeout=5)
+LOGS = boto3.client("logs", region_name=AWS_REGION, config=CFG)
+WAF = boto3.client("wafv2", region_name=AWS_REGION, config=CFG)
+DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+IGNORED = ("/health", "/ping", "/favicon.ico")
+HOST_RE = re.compile(r"^\.?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$")
+LOCK = threading.Lock()
+WIN_MS = SURI_WIN_MS = int(time.time() * 1000) - 300000
+CACHE = {"waf": (0.0, None), "suri": (0.0, None)}
+LAST_TEST_TS = 0.0
+
+def ignored(u):
+    low = (u or "").lower()
+    return any(low == p or low.startswith(p + "/") or low.startswith(p + "?") for p in IGNORED)
+
+def utc(ms):
+    return datetime.datetime.fromtimestamp(ms / 1000.0, tz=datetime.timezone.utc).strftime("%H:%M:%S UTC")
+
+def imds():
+    try:
+        with DIRECT.open(urllib.request.Request("http://169.254.169.254/latest/api/token", method="PUT", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"}), timeout=2) as r:
+            tok = r.read().decode()
+        g = lambda p: DIRECT.open(urllib.request.Request("http://169.254.169.254/latest/meta-data/" + p, headers={"X-aws-ec2-metadata-token": tok}), timeout=2).read().decode()
+        return {"region": g("placement/region"), "az": g("placement/availability-zone"), "id": g("instance-id"), "ip": g("local-ipv4")}
+    except Exception:
+        return {"region": AWS_REGION, "az": "unknown", "id": "unknown", "ip": "unknown"}
+
+META = imds()
+
+def fetch_counting():
+    if not COUNTING_URL: return {"status": "Standalone", "count": None, "ms": None}
+    t0 = time.perf_counter()
+    try:
+        with DIRECT.open(urllib.request.Request(COUNTING_URL), timeout=3) as r: d = json.loads(r.read().decode())
+        return {"status": "Connected", "count": d.get("count"), "ms": round((time.perf_counter() - t0) * 1000, 1)}
+    except Exception as e:
+        return {"status": "Unreachable (" + type(e).__name__ + ")", "count": None, "ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+def subrule(entry, rid):
+    for rg in entry.get("ruleGroupList", []):
+        if rg.get("ruleGroupId") == rid:
+            t = (rg.get("terminatingRule") or {}).get("ruleId")
+            if t: return t
+            for nt in rg.get("nonTerminatingMatchingRules", []):
+                if nt.get("ruleId"): return nt["ruleId"]
+    return "-"
+
+def cwl_waf(win_ms):
+    evs, warns = [], []
+    if not LOG_GROUP: return evs, warns
+    try:
+        for pg in LOGS.get_paginator("filter_log_events").paginate(logGroupName=LOG_GROUP, startTime=win_ms, filterPattern='{ ($.httpRequest.uri != "/health*") && ($.httpRequest.uri != "/ping*") && ($.httpRequest.uri != "/favicon.ico") }', PaginationConfig={"MaxItems": 250, "PageSize": 100}):
+            for it in pg.get("events", []):
+                try: p = json.loads(it.get("message", "{}"))
+                except ValueError: continue
+                req = p.get("httpRequest", {}); uri = req.get("uri", "/")
+                if ignored(uri): continue
+                args = req.get("args", ""); ts = int(p.get("timestamp") or it.get("timestamp") or 0)
+                rid = p.get("terminatingRuleId", "Default_Action")
+                nts = [(nt["ruleId"], "-") for nt in p.get("nonTerminatingMatchingRules", []) if nt.get("ruleId")]
+                for rg in p.get("ruleGroupList", []):
+                    for ntm in rg.get("nonTerminatingMatchingRules", []):
+                        if rg.get("ruleGroupId"): nts.append((rg["ruleGroupId"], ntm.get("ruleId", "-")))
+                red = sorted({(h.get("name") or "").lower() for h in (req.get("headers") or []) if (h.get("name") or "").lower() in ("authorization", "cookie") and h.get("value") == "REDACTED"})
+                evs.append({"ts": ts, "time_utc": utc(ts) if ts else "-", "action": p.get("action", "ALLOW"), "rule": rid, "sub_rule": subrule(p, rid), "nts": nts, "ip": req.get("clientIp", "-"), "country": req.get("country", "-"), "method": req.get("httpMethod", "GET"), "uri": uri + ("?" + args if args else ""), "redacted": ", ".join(red) or "-", "w": 1})
+    except LOGS.exceptions.ResourceNotFoundException: pass
+    except ClientError as e: warns.append("CWL: " + str(e))
+    return evs, warns
+
+def samp_waf(win_ms, latest_ms):
+    evs, warns = [], []
+    if not ACL_ARN: return evs, warns
+    end_dt = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=2)
+    start_dt = max(datetime.datetime.fromtimestamp(win_ms / 1000.0, tz=datetime.timezone.utc), end_dt - datetime.timedelta(minutes=15))
+    if start_dt >= end_dt: start_dt = end_dt - datetime.timedelta(seconds=10)
+    for r in RULES:
+        if not r["metric"]: continue
+        try: resp = WAF.get_sampled_requests(WebAclArn=ACL_ARN, RuleMetricName=r["metric"], Scope="REGIONAL", TimeWindow={"StartTime": start_dt, "EndTime": end_dt}, MaxItems=50)
+        except ClientError as e: warns.append("WAF " + r["id"] + ": " + str(e)); continue
+        for sr in resp.get("SampledRequests", []):
+            to = sr.get("Timestamp")
+            if not to: continue
+            ts = int(to.timestamp() * 1000)
+            if ts <= max(win_ms, latest_ms + 1500): continue
+            req = sr.get("Request", {}); uri = req.get("URI", "/")
+            if ignored(uri): continue
+            evs.append({"ts": ts, "time_utc": utc(ts), "action": sr.get("Action", "BLOCK"), "rule": r["id"], "sub_rule": sr.get("RuleNameWithinRuleGroup") or "-", "nts": [], "ip": req.get("ClientIP", "-"), "country": req.get("Country", "-"), "method": req.get("Method", "GET"), "uri": uri, "redacted": "-", "w": int(sr.get("Weight") or 1)})
+    return evs, warns
+
+def waf_snap(force=False):
+    with LOCK:
+        cat, cdata = CACHE["waf"]
+        if not force and cdata and (time.time() - cat) < 2.5: return cdata
+        wms = WIN_MS
+    cwl, cw = cwl_waf(wms)
+    samp, sw = samp_waf(wms, max([e["ts"] for e in cwl], default=0))
+    st = {r["id"]: {"id": r["id"], "priority": r["priority"], "wcu": r["wcu"], "purpose": r["purpose"], "blocked": 0, "counted": 0, "subs": {}} for r in RULES}
+    al = bl = 0
+    for ev in cwl + samp:
+        w, act, rid = ev["w"], ev["action"], ev["rule"]
+        if act == "ALLOW": al += w
+        elif act == "BLOCK":
+            bl += w
+            if rid in st:
+                st[rid]["blocked"] += w
+                if ev["sub_rule"] != "-": st[rid]["subs"][ev["sub_rule"]] = st[rid]["subs"].get(ev["sub_rule"], 0) + w
+        elif act == "COUNT" and rid in st:
+            st[rid]["counted"] += w
+            if ev["sub_rule"] != "-": st[rid]["subs"][ev["sub_rule"]] = st[rid]["subs"].get(ev["sub_rule"], 0) + w
+        for ni, ns in ev["nts"]:
+            if ni in st:
+                st[ni]["counted"] += 1
+                if ns != "-": st[ni]["subs"][ns] = st[ni]["subs"].get(ns, 0) + 1
+    ro = [{"id": st[r["id"]]["id"], "priority": st[r["id"]]["priority"], "wcu": st[r["id"]]["wcu"], "purpose": st[r["id"]]["purpose"], "blocked": st[r["id"]]["blocked"], "counted": st[r["id"]]["counted"], "top_sub_rules": [k + " (" + str(v) + ")" for k, v in sorted(st[r["id"]]["subs"].items(), key=lambda x: x[1], reverse=True)[:3]]} for r in RULES]
+    out = {"window_since_utc": utc(wms), "updated_utc": utc(int(time.time() * 1000)), "totals": {"allowed": al, "blocked": bl}, "rules": ro, "recent_events": sorted(cwl + samp, key=lambda x: x["ts"], reverse=True)[:10], "warnings": cw + sw}
+    with LOCK: CACHE["waf"] = (time.time(), out)
+    return out
+
+def squid_get():
+    if not SQUID_STATS_URL: return {"ok": False, "error": "Not configured"}
+    try:
+        with DIRECT.open(urllib.request.Request(SQUID_STATS_URL), timeout=3) as r: d = json.loads(r.read().decode())
+        d["ok"] = True
+        return d
+    except Exception as e: return {"ok": False, "error": str(e)}
+
+def squid_rule(op, dom):
+    d = (dom or "").strip().lower()
+    if op not in ("add_allow", "remove_allow", "add_block", "remove_block") or not HOST_RE.match(d) or not SQUID_STATS_URL:
+        return {"ok": False, "error": "Invalid operation or domain"}
+    try:
+        req = urllib.request.Request(SQUID_STATS_URL.rsplit("/", 1)[0] + "/rules", data=json.dumps({"op": op, "domain": d}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        with DIRECT.open(req, timeout=5) as r: return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try: return json.loads(e.read().decode())
+        except Exception: return {"ok": False, "error": "HTTP " + str(e.code)}
+    except Exception as e: return {"ok": False, "error": str(e)}
+
+def squid_test(host):
+    h = (host or "").strip().lower()
+    if not HOST_RE.match(h) or not SQUID_PROXY_URL: return {"host": h, "result": "ERROR", "detail": "Invalid domain"}
+    h = h.lstrip(".")
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({"http": SQUID_PROXY_URL, "https": SQUID_PROXY_URL}))
+    try:
+        with op.open(urllib.request.Request("https://" + h + "/", method="HEAD", headers={"User-Agent": "SquidLabTest/1.0"}), timeout=6) as r:
+            return {"host": h, "result": "ALLOWED", "detail": "HTTP " + str(r.status)}
+    except urllib.error.HTTPError as e: return {"host": h, "result": "ALLOWED", "detail": "HTTP " + str(e.code)}
+    except urllib.error.URLError as e:
+        r = str(e.reason)
+        return {"host": h, "result": "DENIED (403)" if ("403" in r or "Forbidden" in r) else "ERROR", "detail": r}
+    except Exception as e: return {"host": h, "result": "ERROR", "detail": str(e)}
+
+def sdir(s, d):
+    if (s.startswith("10.10.") and d.startswith("10.20.")) or (s.startswith("10.20.") and d.startswith("10.10.")): return "East-West"
+    if not (s.startswith("10.") or s.startswith("172.") or s.startswith("192.168.")): return "Ingress"
+    return "Egress"
+
+def pts(s, fb):
+    try: return int(datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000) if s else fb
+    except Exception: return fb
+
+def suri_snap(force=False, win_ov=None):
+    with LOCK:
+        cat, cdata = CACHE["suri"]
+        if win_ov is None and not force and cdata and (time.time() - cat) < 2.5: return cdata
+        wms = win_ov if win_ov is not None else SURI_WIN_MS
+    evs, warns = [], []
+    if SURI_LOG_GROUP:
+        try:
+            for pg in LOGS.get_paginator("filter_log_events").paginate(logGroupName=SURI_LOG_GROUP, startTime=wms, PaginationConfig={"MaxItems": 200, "PageSize": 100}):
+                for it in pg.get("events", []):
+                    try: p = json.loads(it.get("message", "{}"))
+                    except ValueError: continue
+                    et = p.get("event_type", "")
+                    if et not in ("alert", "drop"): continue
+                    al = p.get("alert") or {}
+                    act = "DROP" if (et == "drop" or (al.get("action") or "").lower() == "blocked") else "ALERT"
+                    src, dst = p.get("src_ip", "-"), p.get("dest_ip", "-")
+                    sp, dp = p.get("src_port", ""), p.get("dest_port", "")
+                    ts = pts(p.get("timestamp"), int(it.get("timestamp") or 0))
+                    evs.append({"ts": ts, "time_utc": utc(ts) if ts else "-", "action": act, "mode": "IPS" if act == "DROP" else "IDS", "direction": sdir(src, dst), "sid": al.get("signature_id") or 0, "signature": al.get("signature") or ("Suricata " + act), "src": src + (":" + str(sp) if sp else ""), "dst": dst + (":" + str(dp) if dp else ""), "proto": p.get("proto", "-"), "sni": ((p.get("tls") or {}).get("sni")) or ((p.get("http") or {}).get("hostname")) or "-", "payload": (p.get("payload_printable") or "")[:200]})
+        except LOGS.exceptions.ResourceNotFoundException: pass
+        except ClientError as e: warns.append("Suricata CWL: " + str(e))
+    sigs, ids_c, ips_c, in_c, ew_c, eg_c = {}, 0, 0, 0, 0, 0
+    for ev in evs:
+        if ev["action"] == "DROP": ips_c += 1
+        else: ids_c += 1
+        if ev["direction"] == "Ingress": in_c += 1
+        elif ev["direction"] == "East-West": ew_c += 1
+        else: eg_c += 1
+        k = str(ev["sid"]) + "|" + ev["action"]
+        if k not in sigs: sigs[k] = {"sid": ev["sid"], "signature": ev["signature"], "mode": ev["mode"], "direction": ev["direction"], "hits": 0, "last_seen": ev["time_utc"], "last_ts": ev["ts"]}
+        sigs[k]["hits"] += 1
+        if ev["ts"] >= sigs[k]["last_ts"]: sigs[k]["last_seen"] = ev["time_utc"]; sigs[k]["last_ts"] = ev["ts"]
+    out = {"window_since_utc": utc(wms), "updated_utc": utc(int(time.time() * 1000)), "totals": {"ids_alerts": ids_c, "ips_dropped": ips_c, "ingress": in_c, "east_west": ew_c, "egress": eg_c}, "signatures": sorted(sigs.values(), key=lambda x: x["last_ts"], reverse=True)[:10], "recent_events": sorted(evs, key=lambda x: x["ts"], reverse=True)[:10], "warnings": warns}
+    if win_ov is None:
+        with LOCK: CACHE["suri"] = (time.time(), out)
+    return out
+
+def suri_test(mode):
+    if mode not in ("ids", "ips") or not COUNTING_URL: return 400, {"ok": False, "error": "Invalid mode or Counting URL"}
+    nonce = secrets.token_hex(4).upper()
+    start_ms = int(time.time() * 1000) - 2000
+    marker = ("IDS-DETECT-" if mode == "ids" else "IPS-BLOCK-") + nonce
+    path = "/suricata-ids-test" if mode == "ids" else "/suricata-ips-test"
+    req = urllib.request.Request(COUNTING_URL.rstrip("/") + path + "?nonce=" + nonce, method="GET", headers={"X-Suricata-Test": marker, "User-Agent": "SuricataLabTest/1.0"})
+    t0 = time.perf_counter()
+    blocked, status_txt = False, ""
+    try:
+        with DIRECT.open(req, timeout=3) as r: status_txt = "Allowed through inspection path (HTTP " + str(r.status) + ")"
+    except urllib.error.HTTPError as e: status_txt = "Reached Counting backend (HTTP " + str(e.code) + ")"
+    except Exception as e: blocked = True; status_txt = "Blocked inline / Timed out (" + type(e).__name__ + ")"
+    ms = round((time.perf_counter() - t0) * 1000, 1)
+    matched = None
+    for _ in range(4):
+        time.sleep(2.0)
+        for ev in suri_snap(force=True, win_ov=start_ms).get("recent_events", []):
+            if marker in ev.get("payload", ""): matched = ev; break
+        if matched: break
+    return 200, {"ok": True, "mode": mode.upper(), "marker": marker, "executed_utc": utc(int(time.time() * 1000)), "elapsed_ms": ms, "blocked_at_network": blocked, "traffic_status": status_txt, "suricata_matched": matched is not None, "suricata_event": matched}
+
+HTML_TMPL = """<!doctype html><html><head><meta charset="utf-8"/><title>{title} - WAF+Squid+Suricata</title><style>
+*{{box-sizing:border-box}}body{{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:20px 14px}}.wrap{{max-width:1050px;margin:0 auto;display:flex;flex-direction:column;gap:16px}}
+.card{{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:18px}}.top{{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}}
+h1{{margin:0;font-size:20px;color:#38bdf8}}h2{{margin:0;font-size:16px;color:#f8fafc}}p.sub{{margin:4px 0 10px;color:#94a3b8;font-size:12px}}
+.grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:10px}}.grid2{{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}}
+.stat{{background:#0f172a;border:1px solid #334155;border-radius:9px;padding:9px 11px}}.k{{font-size:11px;color:#94a3b8;margin-bottom:3px}}.v{{font-size:17px;font-weight:700;font-family:ui-monospace,monospace}}.mt{{margin-top:10px}}
+.b{{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:600;white-space:nowrap}}
+.b.ok{{background:#14532d;color:#4ade80}}.b.warn{{background:#78350f;color:#fbbf24}}.b.blk{{background:#7f1d1d;color:#f87171}}.b.inf{{background:#0c4a6e;color:#38bdf8}}.b.idl{{background:#334155;color:#cbd5e1}}
+.tw{{width:100%;overflow-x:auto}}table{{width:100%;border-collapse:collapse;margin-top:5px}}th,td{{text-align:left;padding:6px;border-bottom:1px solid #334155;font-size:12px;vertical-align:top;word-break:break-word}}
+th{{color:#94a3b8;white-space:nowrap}}td.m{{font-family:ui-monospace,monospace}}td.nw{{white-space:nowrap}}.mu{{color:#94a3b8}}.sm{{font-size:12px}}.bar{{display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin:8px 0}}
+button{{background:#0284c7;color:#fff;border:none;border-radius:7px;padding:6px 10px;font-size:12px;font-weight:600;cursor:pointer}}button.sec{{background:#334155}}button.atk{{background:#b91c1c}}button.okb{{background:#15803d}}button.fld{{background:#b45309}}
+input{{background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:7px;padding:6px 9px;font-size:12px;min-width:180px}}
+.box{{margin-top:5px;padding:8px 10px;border-radius:7px;background:#0f172a;border:1px solid #334155;font-family:ui-monospace,monospace;font-size:12px;color:#cbd5e1;white-space:pre-wrap}}
+.chips{{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}}.chipx{{background:#0f172a;color:#e2e8f0;border:none;border-radius:999px;padding:1px 5px;font-size:11px;cursor:pointer}}
+@media(max-width:740px){{.grid,.grid2{{grid-template-columns:1fr}}}}
+</style></head><body><div class="wrap">
+<div class="card">
+  <div class="top"><h1>Served from: {label}</h1><span class="b {badge}">Counting: {cstatus}</span></div>
+  <p class="sub">Ingress: IGW &rarr; GWLBE &rarr; Suricata &rarr; NLB &rarr; ALB+WAF &rarr; Dashboard | East-West: TGW (Appliance Mode) &rarr; Suricata &rarr; Counting | Egress: Squid (:3128) &rarr; Suricata &rarr; Regional NAT GW</p>
+  <div class="grid"><div class="stat"><div class="k">Live Counter</div><div class="v">{count}</div></div><div class="stat"><div class="k">Browser &rarr; Dashboard</div><div class="v" id="brtt">...</div></div><div class="stat"><div class="k">Dashboard &rarr; Counting</div><div class="v">{brtt}</div></div><div class="stat"><div class="k">Preserved Client IP</div><div class="v" style="font-size:14px">{cip}</div></div></div>
+  <div class="top sm mu"><span>Region: {region} ({az}) | Instance: {iid} ({pip})</span><span>Loaded: {ts}</span></div>
+</div>
+<div class="card">
+  <div class="top"><div><h2>Network Inspection: Suricata IDS/IPS Monitor (GWLB GENEVE)</h2><p class="sub">Log Group: {suri_lg}</p></div>
+    <div class="bar"><span class="b ok" id="su-ids">IDS Alerts: 0</span><span class="b blk" id="su-ips">IPS Dropped: 0</span><span class="b inf" id="su-ew">East-West: 0</span><span class="b idl" id="su-in">Ingress: 0</span><span class="b idl" id="su-eg">Egress: 0</span></div></div>
+  <div class="bar"><button onclick="refreshAll(false)">Refresh All</button><button class="sec" onclick="refreshAll(true)">Reset Counters</button><span id="su-st" class="mu sm">Loading...</span></div>
+  <strong class="sm">Authenticated Suricata IDS vs IPS Tester (East-West via TGW &rarr; GWLB &rarr; Suricata)</strong>
+  <div class="bar"><input id="su-tok" type="password" placeholder="Enter suricata_test_token"/><button class="okb" onclick="runSuri('ids')">Run IDS Test (Alert + Allow)</button><button class="atk" onclick="runSuri('ips')">Run IPS Test (Inline Drop)</button></div>
+  <div class="box" id="su-tres">Enter suricata_test_token and click IDS Test or IPS Test.</div>
+  <div class="mt"><strong class="sm">Per-Signature Hit Count</strong><div class="tw"><table><thead><tr><th>SID</th><th>Mode</th><th>Direction</th><th>Signature</th><th>Hits</th><th>Last Seen</th></tr></thead><tbody id="su-sig"></tbody></table></div></div>
+  <div class="mt"><strong class="sm">Recent Suricata Events</strong><div class="tw"><table><thead><tr><th>Time</th><th>Action</th><th>Direction</th><th>Src &rarr; Dst</th><th>Proto / SNI</th><th>Signature</th></tr></thead><tbody id="su-ev"></tbody></table></div></div>
+</div>
+<div class="card">
+  <div class="top"><div><h2>Inbound Protection: AWS WAFv2 ({acl})</h2><p class="sub">Log Group: {lg}</p></div>
+    <div class="bar"><span class="b ok" id="wa">Allowed: 0</span><span class="b blk" id="wb">Blocked: 0</span><span class="b inf">1,102 / 5,000 WCU</span></div></div>
+  <div class="bar"><span id="pst" class="mu sm">Loading...</span></div>
+  <div class="tw"><table><thead><tr><th>Priority</th><th>WAF Rule</th><th>WCU</th><th>Blocked</th><th>Counted</th><th>Matched Sub-Rules</th><th>Status</th></tr></thead><tbody id="rtb"></tbody></table></div>
+  <div class="bar"><button onclick="wafTest('/','Normal')">Normal (200)</button><button class="atk" onclick="wafTest('/?id=1%27%20OR%20%271%27%3D%271','SQLi')">SQLi (403)</button><button class="atk" onclick="wafTest('/?file=../../etc/passwd','LFI')">Path Traversal (403)</button><button class="atk" onclick="wafTest('/WEB-INF/web.xml','BadInput')">/WEB-INF (403)</button><button class="fld" onclick="flood()">Flood x55 (429)</button></div>
+  <div class="box" id="tres">Click any WAF test button above.</div>
+  <div class="tw mt"><table><thead><tr><th>Time</th><th>Action</th><th>Rule</th><th>Sub-Rule</th><th>Client IP</th><th>Request</th><th>Redacted</th></tr></thead><tbody id="etb"></tbody></table></div>
+</div>
+<div class="card">
+  <div class="top"><div><h2>Outbound Protection: Live Squid Proxy (:3128)</h2></div>
+    <div class="bar"><span class="b ok" id="sqa">Allowed: 0</span><span class="b blk" id="sqd">Denied (403): 0</span></div></div>
+  <div class="bar"><span id="sq-st" class="mu sm">Loading...</span></div>
+  <div class="bar"><button class="okb" onclick="sqTest('github.com')">Test github.com</button><button class="atk" onclick="sqTest('example.com')">Test example.com</button><button class="atk" onclick="sqTest('google.com')">Test google.com</button><input id="sq-dom" placeholder="custom domain"/><button onclick="sqTest(G('sq-dom').value)">Test Domain</button></div>
+  <div class="box" id="sq-tres">Click a button above to test outbound Squid filtering.</div>
+  <div class="bar"><input id="sq-rdom" placeholder="domain (e.g. .example.com)"/><button class="okb" onclick="modRule('add_allow',G('sq-rdom').value)">+ Add Allowed</button><button class="atk" onclick="modRule('add_block',G('sq-rdom').value)">+ Add Blocked</button><span id="sq-rmsg" class="mu sm"></span></div>
+  <div class="grid2"><div class="stat"><div class="k">Allowed Domains</div><div class="chips" id="sq-ac">-</div></div><div class="stat"><div class="k">Blocked Domains (Overrides Allow)</div><div class="chips" id="sq-bc">-</div></div></div>
+  <div class="tw mt"><table><thead><tr><th>Domain</th><th>Allowed Hits</th><th>Denied Hits (403)</th><th>Last Seen</th><th>Status</th></tr></thead><tbody id="sq-dt"></tbody></table></div>
+  <div class="tw mt"><table><thead><tr><th>Time</th><th>Result</th><th>Client IP</th><th>Method</th><th>Destination</th><th>Squid Code</th></tr></thead><tbody id="sq-et"></tbody></table></div>
+</div></div>
+<script>
+const E=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const G=id=>document.getElementById(id);
+(async()=>{{try{{await fetch('/ping?w=1',{{cache:'no-store'}});const t=performance.now();await fetch('/ping?t='+Date.now(),{{cache:'no-store'}});G('brtt').textContent=(performance.now()-t).toFixed(1)+' ms';}}catch{{G('brtt').textContent='N/A';}}}})();
+async function loadSuri(f,r){{
+  const q=r?'reset=1':(f?'refresh=1':'');
+  try{{
+    const d=await(await fetch('/health/suricata-monitor?'+q+'&t='+Date.now(),{{cache:'no-store'}})).json();
+    G('su-ids').textContent='IDS Alerts: '+d.totals.ids_alerts;G('su-ips').textContent='IPS Dropped: '+d.totals.ips_dropped;
+    G('su-ew').textContent='East-West: '+d.totals.east_west;G('su-in').textContent='Ingress: '+d.totals.ingress;G('su-eg').textContent='Egress: '+d.totals.egress;
+    G('su-st').textContent='Since '+d.window_since_utc+' | Updated '+d.updated_utc+(d.warnings[0]?' | '+d.warnings[0]:'');
+    G('su-sig').innerHTML=d.signatures.length?d.signatures.map(s=>`<tr><td class="m nw">$${{E(s.sid)}}</td><td class="nw"><span class="b $${{s.mode==='IPS'?'blk':'ok'}}">$${{E(s.mode)}}</span></td><td class="nw">$${{E(s.direction)}}</td><td>$${{E(s.signature)}}</td><td class="m">$${{E(s.hits)}}</td><td class="m nw">$${{E(s.last_seen)}}</td></tr>`).join(''):'<tr><td colspan="6" style="color:#94a3b8">No events yet.</td></tr>';
+    G('su-ev').innerHTML=d.recent_events.length?d.recent_events.map(e=>`<tr><td class="m nw">$${{E(e.time_utc)}}</td><td class="nw"><span class="b $${{e.action==='DROP'?'blk':'ok'}}">$${{E(e.mode+' '+e.action)}}</span></td><td class="nw">$${{E(e.direction)}}</td><td class="m">$${{E(e.src)}} &rarr; $${{E(e.dst)}}</td><td class="m">$${{E(e.proto)}} / $${{E(e.sni)}}</td><td>$${{E(e.signature)}}</td></tr>`).join(''):'<tr><td colspan="6" style="color:#94a3b8">No events yet.</td></tr>';
+  }}catch(e){{G('su-st').textContent='Error: '+e;}}
+}}
+async function runSuri(m){{
+  const tok=G('su-tok').value.trim(),box=G('su-tres');
+  if(!tok){{box.textContent='Enter suricata_test_token first.';return;}}
+  box.textContent='Running '+m.toUpperCase()+' test via TGW -> GWLB -> Suricata...';
+  try{{
+    const res=await fetch('/health/suricata-test',{{method:'POST',headers:{{'Content-Type':'application/json','X-Suricata-Test-Token':tok}},body:JSON.stringify({{mode:m}}),cache:'no-store'}}),r=await res.json();
+    if(!res.ok||!r.ok){{box.textContent='HTTP '+res.status+': '+(r.error||'Rejected');return;}}
+    const ev=r.suricata_matched&&r.suricata_event?`Suricata $${{r.suricata_event.mode}} $${{r.suricata_event.action}} | SID $${{r.suricata_event.sid}} | $${{r.suricata_event.signature}} | $${{r.suricata_event.time_utc}}`:'Pending in CloudWatch Logs (wait a few seconds)';
+    box.textContent=`[$${{r.mode}} @ $${{r.executed_utc}}] $${{r.marker}} ($${{r.elapsed_ms}} ms)\nTraffic: $${{r.traffic_status}}\nTelemetry: $${{ev}}`;
+  }}catch(e){{box.textContent='Error: '+e;}}
+  loadSuri(true,false);
+}}
+async function loadWaf(f,r){{
+  const q=r?'reset=1':(f?'refresh=1':'');
+  try{{
+    const d=await(await fetch('/health/waf-monitor?'+q+'&t='+Date.now(),{{cache:'no-store'}})).json();
+    G('wa').textContent='Allowed: '+d.totals.allowed;G('wb').textContent='Blocked: '+d.totals.blocked;
+    G('pst').textContent='Since '+d.window_since_utc+' | Updated '+d.updated_utc+(d.warnings[0]?' | '+d.warnings[0]:'');
+    G('rtb').innerHTML=d.rules.map(r=>`<tr><td class="m nw">$${{E(r.priority)}}</td><td><strong>$${{E(r.id)}}</strong><br><span style="color:#94a3b8">$${{E(r.purpose)}}</span></td><td class="nw"><span class="b inf">$${{E(r.wcu)}} WCU</span></td><td class="m">$${{E(r.blocked)}}</td><td class="m">$${{E(r.counted)}}</td><td class="m">$${{r.top_sub_rules.length?E(r.top_sub_rules.join(', ')):'-'}}</td><td class="nw"><span class="b $${{r.blocked>0?'blk':(r.counted>0?'warn':'idl')}}">$${{r.blocked>0?'Blocking ('+r.blocked+')':(r.counted>0?'Counting ('+r.counted+')':'Idle')}}</span></td></tr>`).join('');
+    G('etb').innerHTML=d.recent_events.length?d.recent_events.map(e=>`<tr><td class="m nw">$${{E(e.time_utc)}}</td><td class="nw"><span class="b $${{e.action==='BLOCK'?'blk':(e.action==='ALLOW'?'ok':'warn')}}">$${{E(e.action)}}</span></td><td class="m">$${{E(e.rule)}}</td><td class="m">$${{E(e.sub_rule)}}</td><td class="m nw">$${{E(e.ip)}} ($${{E(e.country)}})</td><td class="m">$${{E(e.method)}} $${{E(e.uri)}}</td><td class="m">$${{E(e.redacted)}}</td></tr>`).join(''):'<tr><td colspan="7" style="color:#94a3b8">No events yet.</td></tr>';
+  }}catch(e){{G('pst').textContent='Error: '+e;}}
+}}
+const chips=(id,arr,op,c)=>{{G(id).innerHTML=arr&&arr.length?arr.map(x=>`<span class="b $${{c}}">$${{E(x)}} <button type="button" class="chipx" data-op="$${{E(op)}}" data-dom="$${{E(x)}}" onclick="modRule(this.dataset.op,this.dataset.dom)">x</button></span>`).join(''):'None';}};
+async function loadSquid(){{
+  try{{
+    const d=await(await fetch('/health/squid-monitor?t='+Date.now(),{{cache:'no-store'}})).json();
+    if(!d.ok){{G('sq-st').textContent='Error: '+(d.error||'unavailable');return;}}
+    G('sqa').textContent='Allowed: '+d.totals.allowed;G('sqd').textContent='Denied (403): '+d.totals.denied;
+    G('sq-st').textContent='Updated '+d.updated_utc;
+    chips('sq-ac',d.rules.allowed,'remove_allow','ok');chips('sq-bc',d.rules.blocked,'remove_block','blk');
+    G('sq-dt').innerHTML=d.domains.length?d.domains.map(x=>`<tr><td class="m">$${{E(x.domain)}}</td><td class="m" style="color:#4ade80">$${{E(x.allowed)}}</td><td class="m" style="color:#f87171">$${{E(x.denied)}}</td><td class="m nw">$${{E(x.last_utc)}}</td><td class="nw"><span class="b $${{x.last_action==='DENIED'?'blk':'ok'}}">$${{x.last_action==='DENIED'?'Blocked':'Allowed'}}</span></td></tr>`).join(''):'<tr><td colspan="5" style="color:#94a3b8">No hits yet.</td></tr>';
+    G('sq-et').innerHTML=d.recent_events.length?d.recent_events.map(e=>`<tr><td class="m nw">$${{E(e.time_utc)}}</td><td class="nw"><span class="b $${{e.action==='ALLOWED'?'ok':'blk'}}">$${{E(e.action)}}</span></td><td class="m nw">$${{E(e.client_ip)}}</td><td class="m nw">$${{E(e.method)}}</td><td class="m">$${{E(e.domain)}}</td><td class="m nw">$${{E(e.status)}}</td></tr>`).join(''):'<tr><td colspan="6" style="color:#94a3b8">No events yet.</td></tr>';
+  }}catch(e){{G('sq-st').textContent='Error: '+e;}}
+}}
+async function sqTest(dom){{const h=(dom||'').trim(),b=G('sq-tres');if(!h){{b.textContent='Enter a domain.';return;}}b.textContent='Testing '+h+'...';const r=await(await fetch('/health/squid-test?host='+encodeURIComponent(h)+'&t='+Date.now(),{{cache:'no-store'}})).json();b.textContent=r.host+' -> '+r.result+' ('+r.detail+')';setTimeout(loadSquid,800);}}
+async function modRule(op,dom){{const d=(dom||'').trim(),m=G('sq-rmsg');if(!d){{m.textContent='Enter a domain.';return;}}const r=await(await fetch('/health/squid-rule?op='+encodeURIComponent(op)+'&domain='+encodeURIComponent(d)+'&t='+Date.now(),{{cache:'no-store'}})).json();m.textContent=r.message||(r.ok?'Updated':'Failed');setTimeout(loadSquid,500);}}
+async function refreshAll(r){{await Promise.all([loadWaf(true,r),loadSuri(true,r),loadSquid()]);}}
+async function wafTest(p,l){{const b=G('tres'),s=p.indexOf('?')>=0?'&':'?';try{{const r=await fetch(p+s+'_t='+Date.now(),{{cache:'no-store'}});b.textContent=l+' -> HTTP '+r.status;}}catch(e){{b.textContent='Error: '+e;}}setTimeout(()=>loadWaf(true,false),3000);}}
+async function flood(){{let ok=0,b429=0;await Promise.all(Array.from({{length:55}},(_,i)=>fetch('/?flood='+i+'&_t='+Date.now(),{{cache:'no-store'}}).then(r=>{{if(r.status===200)ok++;else if(r.status===429)b429++;}}).catch(()=>{{}})));G('tres').textContent=`Flood: $${{ok}}x200, $${{b429}}x429`;setTimeout(()=>loadWaf(true,false),3000);}}
+loadSuri(false,false);loadWaf(false,false);loadSquid();
+setInterval(()=>loadSuri(false,false),4000);setInterval(()=>loadWaf(false,false),4000);setInterval(loadSquid,4000);
+</script></body></html>"""
+
+class Handler(BaseHTTPRequestHandler):
+    def send_json(self, code, data):
+        b = json.dumps(data).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+    def do_POST(self):
+        global LAST_TEST_TS
+        if urllib.parse.urlparse(self.path).path != "/health/suricata-test": self.send_json(404, {"ok": False, "error": "Not found"}); return
+        tok = (self.headers.get("X-Suricata-Test-Token") or "").strip()
+        if not SURI_TEST_TOKEN or not hmac.compare_digest(tok, SURI_TEST_TOKEN): self.send_json(401, {"ok": False, "error": "Unauthorized"}); return
+        with LOCK:
+            if (time.time() - LAST_TEST_TS) < 3.0: self.send_json(429, {"ok": False, "error": "Wait 3s between tests"}); return
+            LAST_TEST_TS = time.time()
+        try: body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", "0")), 4096)).decode() or "{}")
+        except Exception: self.send_json(400, {"ok": False, "error": "Invalid JSON"}); return
+        c, res = suri_test((body.get("mode") or "").lower()); self.send_json(c, res)
+
+    def do_GET(self):
+        global WIN_MS, SURI_WIN_MS
+        pr = urllib.parse.urlparse(self.path); qs = urllib.parse.parse_qs(pr.query)
+        if pr.path == "/health": self.send_json(200, {"status": "ok", "region": META["region"], "instance_id": META["id"]}); return
+        if pr.path == "/ping": self.send_json(200, {"ok": True, "region": META["region"]}); return
+        if pr.path == "/health/waf-monitor":
+            f = qs.get("refresh") == ["1"]
+            if qs.get("reset") == ["1"]:
+                with LOCK: WIN_MS = int(time.time() * 1000); CACHE["waf"] = (0.0, None); f = True
+            self.send_json(200, waf_snap(force=f)); return
+        if pr.path == "/health/suricata-monitor":
+            f = qs.get("refresh") == ["1"]
+            if qs.get("reset") == ["1"]:
+                with LOCK: SURI_WIN_MS = int(time.time() * 1000); CACHE["suri"] = (0.0, None); f = True
+            self.send_json(200, suri_snap(force=f)); return
+        if pr.path == "/health/squid-monitor": self.send_json(200, squid_get()); return
+        if pr.path == "/health/squid-test": self.send_json(200, squid_test((qs.get("host") or [""])[0])); return
+        if pr.path == "/health/squid-rule": self.send_json(200, squid_rule((qs.get("op") or [""])[0], (qs.get("domain") or [""])[0])); return
+        cip = self.headers.get("X-Forwarded-For", self.client_address[0]); now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        c = fetch_counting(); lbl = REGION_LABEL or META["region"]
+        if "application/json" in self.headers.get("Accept", "") or "format=json" in pr.query:
+            self.send_json(200, {"label": lbl, "region": META["region"], "az": META["az"], "instance_id": META["id"], "private_ip": META["ip"], "client_ip": cip, "timestamp": now, "counting": c}); return
+        pg = HTML_TMPL.format(title=html.escape(lbl), label=html.escape(lbl), badge="ok" if c["status"] == "Connected" else "warn", cstatus=html.escape(c["status"]), count=html.escape(str(c["count"]) if c["count"] is not None else "--"), brtt=html.escape(str(c["ms"]) + " ms" if c["ms"] is not None else "N/A"), cip=html.escape(cip), region=html.escape(META["region"]), az=html.escape(META["az"]), iid=html.escape(META["id"]), pip=html.escape(META["ip"]), ts=html.escape(now), acl=html.escape(ACL_NAME), lg=html.escape(LOG_GROUP or "Disabled"), suri_lg=html.escape(SURI_LOG_GROUP or "Disabled")).encode()
+        self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(pg))); self.end_headers(); self.wfile.write(pg)
+
+    def log_message(self, format, *args): return
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+PYEOF
+
+chmod 0755 "/usr/local/bin/$SERVICE_NAME"
+id -u "$SERVICE_NAME" >/dev/null 2>&1 || useradd --system --no-create-home --shell /sbin/nologin "$SERVICE_NAME"
+
+cat > "/etc/systemd/system/$SERVICE_NAME.service" <<EOF
+[Unit]
+Description=${service_name}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$SERVICE_NAME
+Environment="PORT=$APP_PORT"
+Environment="REGION_LABEL=${region_label}"
+Environment="AWS_REGION=${aws_region}"
+Environment="WAF_WEB_ACL_NAME=${waf_config.web_acl_name}"
+Environment="WAF_WEB_ACL_ARN=${waf_config.web_acl_arn}"
+Environment="WAF_LOG_GROUP_NAME=${waf_config.log_group_name}"
+Environment="WAF_RATE_LIMIT_METRIC=${waf_config.rate_limit_metric}"
+Environment="WAF_COMMON_METRIC=${waf_config.common_metric}"
+Environment="WAF_KNOWN_BAD_METRIC=${waf_config.known_bad_metric}"
+Environment="WAF_SQLI_METRIC=${waf_config.sqli_metric}"
+Environment="SQUID_STATS_URL=${squid_stats_url}"
+Environment="SQUID_PROXY_URL=$PROXY_URL"
+Environment="HTTP_PROXY=$PROXY_URL"
+Environment="HTTPS_PROXY=$PROXY_URL"
+Environment="NO_PROXY=$NO_PROXY_LIST"
+Environment="SURICATA_LOG_GROUP_NAME=${suricata_config.log_group_name}"
+Environment="SURICATA_TEST_TOKEN=${suricata_config.test_token}"
+%{ for key, value in environment ~}
+Environment="${key}=${value}"
+%{ endfor ~}
+ExecStart=/usr/bin/python3 /usr/local/bin/$SERVICE_NAME
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now "$SERVICE_NAME"
