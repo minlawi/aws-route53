@@ -2,16 +2,6 @@
 
 A modular, scenario-based AWS networking lab built with Terraform. Each scenario is kept independent so you can deploy, test, and destroy one routing or security pattern at a time without creating unrelated resources.
 
-## Traffic Flow (Current Baseline)
-```text
-User ─► Public NLB (TCP/80) ─► Internal ALB (HTTP/80) ─► Dashboard App :9002
-Dashboard App ─► http://counting.internal.example.com:9001
-             ─► Transit Gateway ─► Counting Internal ALB (HTTP/9001) ─► Counting App :9001
-Counting VPC internet egress ─► Transit Gateway ─► Dashboard VPC ─► NAT Gateway ─► IGW
-```
-
----
-
 ## Folder Structure
 ```text
 terraform/
